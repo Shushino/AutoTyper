@@ -95,7 +95,7 @@ class RunController:
         self._stop_event.clear()
         self._run_gate.set()
 
-    def run(self, actions: Iterable[Action], countdown_seconds: float | None = None) -> RunResult:
+    def run(self, actions: Iterable[Action | object], countdown_seconds: float | None = None) -> RunResult:
         if self.state != RunState.IDLE:
             raise RuntimeError("run() requires the controller to be IDLE")
 
@@ -131,6 +131,11 @@ class RunController:
                     break
             elif isinstance(action, KeyPress):
                 self._executor.press_key(action.key)
+            elif callable(getattr(action, "execute", None)):
+                # Target-specific semantic steps are intentionally scheduled at
+                # the same pause/stop boundary as ordinary actions.  The
+                # controller never needs to know about Word or Hybrid.
+                action.execute(self._executor)
             else:  # pragma: no cover - defensive guard
                 raise TypeError(f"Unsupported action: {type(action)!r}")
 

@@ -248,16 +248,205 @@ class _FakeDocument:
     ProtectionType = -1
 
 
+class _FakeOptions:
+    AutoFormatAsYouTypeApplyNumberedLists = True
+
+
+class _FakeAutoCorrect:
+    ReplaceText = True
+    ReplaceTextFromSpellingChecker = True
+    CorrectSentenceCaps = True
+
+
 class _FakeApp:
     def __init__(self) -> None:
         self.ActiveDocument = _FakeDocument()
         self.Selection = _FakeSelection(self.ActiveDocument)
+        self.Options = _FakeOptions()
+        self.AutoCorrect = _FakeAutoCorrect()
 
 
 def test_hybrid_adapter_rejects_unsafe_word_context() -> None:
     app = _FakeApp()
     app.ActiveDocument.ReadOnly = True
     with pytest.raises(HybridWordError, match="read-only"):
+        HybridWordAdapter(active_object=lambda _: app).preflight()
+
+
+@pytest.mark.parametrize("original", [False, True])
+def test_hybrid_preflight_scopes_numbered_list_autoformat_and_restores_it(original: bool) -> None:
+    app = _FakeApp()
+    app.Options.AutoFormatAsYouTypeApplyNumberedLists = original
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+
+    context = adapter.preflight()
+    assert app.Options.AutoFormatAsYouTypeApplyNumberedLists is False
+    adapter.restore_session_options(context)
+    assert app.Options.AutoFormatAsYouTypeApplyNumberedLists is original
+
+
+def test_hybrid_preflight_scopes_autocorrect_replacements_and_restores_them() -> None:
+    app = _FakeApp()
+    app.AutoCorrect.ReplaceText = True
+    app.AutoCorrect.ReplaceTextFromSpellingChecker = False
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+
+    context = adapter.preflight()
+    assert app.AutoCorrect.ReplaceText is False
+    assert app.AutoCorrect.ReplaceTextFromSpellingChecker is False
+    assert app.AutoCorrect.CorrectSentenceCaps is False
+    adapter.restore_session_options(context)
+    assert app.AutoCorrect.ReplaceText is True
+    assert app.AutoCorrect.ReplaceTextFromSpellingChecker is False
+    assert app.AutoCorrect.CorrectSentenceCaps is True
+
+
+@pytest.mark.parametrize("original", [False, True])
+def test_hybrid_preflight_scopes_sentence_capitalization_and_restores_it(original: bool) -> None:
+    app = _FakeApp()
+    app.AutoCorrect.CorrectSentenceCaps = original
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+
+    context = adapter.preflight()
+    assert app.AutoCorrect.CorrectSentenceCaps is False
+    assert context.autocorrect_correct_sentence_caps_original is original
+    adapter.restore_session_options(context)
+    assert app.AutoCorrect.CorrectSentenceCaps is original
+
+
+def test_hybrid_preflight_fails_closed_when_sentence_caps_cannot_be_read() -> None:
+    app = _FakeApp()
+
+    class BrokenAutoCorrect(_FakeAutoCorrect):
+        @property
+        def CorrectSentenceCaps(self):
+            raise RuntimeError("sentence caps read failed")
+
+    app.AutoCorrect = BrokenAutoCorrect()
+    with pytest.raises(HybridWordError, match="sentence-capitalization"):
+        HybridWordAdapter(active_object=lambda _: app).preflight()
+    assert app.Options.AutoFormatAsYouTypeApplyNumberedLists is True
+    assert app.AutoCorrect.ReplaceText is True
+    assert app.AutoCorrect.ReplaceTextFromSpellingChecker is True
+
+
+def test_hybrid_preflight_rolls_back_sentence_caps_when_disable_fails() -> None:
+    app = _FakeApp()
+
+    class FailingSentenceCaps(_FakeAutoCorrect):
+        @property
+        def CorrectSentenceCaps(self):
+            return getattr(self, "_sentence_caps", True)
+
+        @CorrectSentenceCaps.setter
+        def CorrectSentenceCaps(self, value):
+            if value is False:
+                raise RuntimeError("sentence caps disable failed")
+            self._sentence_caps = value
+
+    app.AutoCorrect = FailingSentenceCaps()
+    with pytest.raises(HybridWordError, match="AutoCorrect/AutoFormat"):
+        HybridWordAdapter(active_object=lambda _: app).preflight()
+    assert app.Options.AutoFormatAsYouTypeApplyNumberedLists is True
+    assert app.AutoCorrect.ReplaceText is True
+    assert app.AutoCorrect.ReplaceTextFromSpellingChecker is True
+
+
+def test_hybrid_restore_attempts_sentence_caps_with_other_options() -> None:
+    app = _FakeApp()
+
+    class RestoreFailSentenceCaps(_FakeAutoCorrect):
+        @property
+        def CorrectSentenceCaps(self):
+            return getattr(self, "_sentence_caps", True)
+
+        @CorrectSentenceCaps.setter
+        def CorrectSentenceCaps(self, value):
+            if value is True:
+                raise RuntimeError("sentence caps restore failed")
+            self._sentence_caps = value
+
+    app.AutoCorrect = RestoreFailSentenceCaps()
+    context = HybridWordAdapter(active_object=lambda _: app).preflight()
+    with pytest.raises(HybridWordError, match="CorrectSentenceCaps"):
+        HybridWordAdapter(active_object=lambda _: app).restore_session_options(context)
+    assert app.Options.AutoFormatAsYouTypeApplyNumberedLists is True
+    assert app.AutoCorrect.ReplaceText is True
+    assert app.AutoCorrect.ReplaceTextFromSpellingChecker is True
+
+
+def test_hybrid_preflight_rolls_back_options_when_a_later_guard_fails() -> None:
+    app = _FakeApp()
+
+    class FailingAutoCorrect(_FakeAutoCorrect):
+        @property
+        def ReplaceTextFromSpellingChecker(self):
+            return True
+
+        @ReplaceTextFromSpellingChecker.setter
+        def ReplaceTextFromSpellingChecker(self, value):
+            if value is False:
+                raise RuntimeError("disable failed")
+
+    app.AutoCorrect = FailingAutoCorrect()
+    with pytest.raises(HybridWordError, match="Hybrid AutoCorrect/AutoFormat"):
+        HybridWordAdapter(active_object=lambda _: app).preflight()
+
+    assert app.Options.AutoFormatAsYouTypeApplyNumberedLists is True
+    assert app.AutoCorrect.ReplaceText is True
+    assert app.AutoCorrect.ReplaceTextFromSpellingChecker is True
+
+
+def test_hybrid_restore_attempts_all_captured_options_and_reports_failures() -> None:
+    app = _FakeApp()
+
+    class RestoreFailAutoCorrect(_FakeAutoCorrect):
+        @property
+        def ReplaceText(self):
+            return getattr(self, "_replace_text", True)
+
+        @ReplaceText.setter
+        def ReplaceText(self, value):
+            if value is True:
+                raise RuntimeError("replace restore failed")
+            self._replace_text = value
+
+    app.AutoCorrect = RestoreFailAutoCorrect()
+    context = HybridWordAdapter(active_object=lambda _: app).preflight()
+    with pytest.raises(HybridWordError, match="ReplaceText"):
+        HybridWordAdapter(active_object=lambda _: app).restore_session_options(context)
+
+    assert app.Options.AutoFormatAsYouTypeApplyNumberedLists is True
+    assert app.AutoCorrect.ReplaceTextFromSpellingChecker is True
+
+
+def test_hybrid_preflight_skips_missing_optional_autocorrect_member() -> None:
+    app = _FakeApp()
+
+    class PartialAutoCorrect:
+        ReplaceText = True
+        CorrectSentenceCaps = True
+
+    app.AutoCorrect = PartialAutoCorrect()
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+    context = adapter.preflight()
+
+    assert app.AutoCorrect.ReplaceText is False
+    assert not hasattr(context, "autocorrect_replace_spelling_original") or context.autocorrect_replace_spelling_original is None
+    adapter.restore_session_options(context)
+    assert app.AutoCorrect.ReplaceText is True
+
+
+def test_hybrid_preflight_fails_closed_when_numbered_list_option_cannot_be_read() -> None:
+    app = _FakeApp()
+
+    class BrokenOptions:
+        @property
+        def AutoFormatAsYouTypeApplyNumberedLists(self):
+            raise RuntimeError("option read failed")
+
+    app.Options = BrokenOptions()
+    with pytest.raises(HybridWordError, match="disable Word's numbered-list"):
         HybridWordAdapter(active_object=lambda _: app).preflight()
 
 
@@ -485,6 +674,8 @@ class _TableApp:
     def __init__(self, failure: Exception | None = None) -> None:
         self.ActiveDocument = _TableDocument(failure)
         self.Selection = _TableSelection(self.ActiveDocument)
+        self.Options = _FakeOptions()
+        self.AutoCorrect = _FakeAutoCorrect()
 
 
 def _simple_table() -> HybridTable:
@@ -616,6 +807,17 @@ class _RecordingAdapter:
         self.events.append("after-table")
 
 
+class _RestoringAdapter(_RecordingAdapter):
+    def __init__(self, events: list[str], *, fail_restore: bool = False) -> None:
+        super().__init__(events)
+        self.fail_restore = fail_restore
+
+    def restore_session_options(self, context) -> None:
+        self.events.append("restore-options")
+        if self.fail_restore:
+            raise RuntimeError("restore failed")
+
+
 class _RecordingExecutor:
     def __init__(self, events: list[str]) -> None:
         self.events = events
@@ -671,6 +873,29 @@ def test_hybrid_runner_orders_structure_format_focus_and_typing() -> None:
     assert result.completed_targets == 1
     assert events[:4] == ["preflight", "paragraph", "format:Hi", "focus"]
     assert events[-2:] == ["type:H", "type:i"]
+
+
+def test_hybrid_runner_restores_session_options_after_success() -> None:
+    events: list[str] = []
+    runner = HybridRunner(
+        adapter=_RestoringAdapter(events), focus_guard=WordFocusGuard(lambda: True),
+        executor=_RecordingExecutor(events), typing_config=TypingConfig(words_per_minute=1000, countdown_seconds=0),
+        profile="precise", seed=1, hotkey_monitor_factory=_NoopMonitor, status=lambda _: None,
+    )
+    runner.run(HybridDocumentPlan(Path("source.docx"), (HybridParagraph((HybridRun("Hi"),)),)))
+    assert events[-1] == "restore-options"
+
+
+def test_hybrid_runner_does_not_mask_failure_when_option_restore_fails() -> None:
+    events: list[str] = []
+    runner = HybridRunner(
+        adapter=_RestoringAdapter(events, fail_restore=True), focus_guard=WordFocusGuard(lambda: False),
+        executor=_RecordingExecutor(events), typing_config=TypingConfig(words_per_minute=1000, countdown_seconds=0),
+        profile="precise", seed=1, hotkey_monitor_factory=_NoopMonitor, status=lambda _: None,
+    )
+    with pytest.raises(HybridRunError, match="partially modified") as failure:
+        runner.run(HybridDocumentPlan(Path("source.docx"), (HybridParagraph((HybridRun("Hi"),)),)))
+    assert any("restore failed" in note for note in getattr(failure.value, "__notes__", ()))
 
 
 def test_hybrid_runner_handoff_precedes_first_focus_check_and_typing() -> None:
@@ -811,16 +1036,17 @@ def test_hybrid_runner_reports_preflight_failure_without_typing() -> None:
     assert not any(item.startswith("type:") for item in events)
 
 
-def test_hybrid_passes_typo_rate_and_bounded_local_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hybrid_passes_typo_rate_to_semantic_planner(monkeypatch: pytest.MonkeyPatch) -> None:
     import autotype.hybrid_runner as hybrid_runner_module
+    from autotype.hybrid_corrections import HybridRunPlan, TypeSegment
 
     calls: list[dict] = []
 
-    def fake_behaviour(actions, **kwargs):
+    def fake_plan(text, **kwargs):
         calls.append(kwargs)
-        return list(actions)
+        return HybridRunPlan(kwargs["run_id"], text, (TypeSegment(text),))
 
-    monkeypatch.setattr(hybrid_runner_module, "apply_human_behaviour", fake_behaviour)
+    monkeypatch.setattr(hybrid_runner_module, "build_hybrid_run_plan", fake_plan)
     events: list[str] = []
     runner = HybridRunner(
         adapter=_RecordingAdapter(events), focus_guard=WordFocusGuard(lambda: True), executor=_RecordingExecutor(events),
@@ -830,7 +1056,7 @@ def test_hybrid_passes_typo_rate_and_bounded_local_policy(monkeypatch: pytest.Mo
     runner.run(HybridDocumentPlan(Path("source.docx"), (HybridParagraph((HybridRun("text"),)),)))
 
     assert calls[0]["typo_rate"] == 0.2
-    assert calls[0]["correction_policy"] == "bounded_local"
+    assert calls[0]["profile"] == "natural"
 
 
 def test_hybrid_rejects_unsafe_navigation_actions_before_typing(monkeypatch: pytest.MonkeyPatch) -> None:

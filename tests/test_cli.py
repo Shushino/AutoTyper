@@ -102,6 +102,16 @@ def test_parser_uses_word_safe_default_controls() -> None:
     assert not hasattr(args, "stop_key")
 
 
+def test_parser_accepts_hybrid_sync_trace_without_persisting_it() -> None:
+    args = build_parser().parse_args(["--target", "hybrid", "--hybrid-sync-trace", "trace.jsonl"])
+    assert args.hybrid_sync_trace == Path("trace.jsonl")
+
+
+def test_hybrid_sync_trace_is_rejected_for_other_targets() -> None:
+    with pytest.raises(SystemExit):
+        main(["hello", "--target", "keyboard", "--hybrid-sync-trace", "trace.jsonl", "--dry-run"])
+
+
 def test_parser_help_includes_examples_and_progress_flag() -> None:
     help_text = build_parser().format_help()
 

@@ -45,9 +45,9 @@ possibility. Reopen both Word and AutoType normally before retrying.
   widths, and deterministic visible borders;
 - visible character-by-character typing with configured profile, speed, seed,
   pauses, `PAUSE`/`CTRL+PAUSE` controls, and persistent custom hotkeys;
-- bounded-local immediate typo correction. A wrong local sequence may be
-  corrected with local Backspace and retyping, but the correction remains inside
-  the active Hybrid run.
+- bounded-local typo correction, including delayed realization within one
+  active Hybrid run. A wrong word can be typed, followed by later text, then
+  selected and visibly corrected with Backspace and retyping.
 
 ## What it does not support
 
@@ -58,10 +58,36 @@ colours, advanced typography, nested/custom lists, sections/page setup, shapes,
 text boxes, comments, tracked changes, macros, bookmarks, or arbitrary-DOCX/
 pixel-perfect fidelity.
 
-Hybrid corrections do not use delayed navigation, word selection, or
-selection-based replacement. Corrections cannot cross a run, paragraph, or
-table-cell boundary. Those richer delayed/navigation-based corrections remain
-optional future work and are not part of the shipped M14.11.2 behavior.
+Hybrid delayed corrections use Word COM only to select an already-verified
+wrong word, then use visible keyboard Backspace and retyping. They never send
+keyboard navigation or selection shortcuts, and cannot cross a run, paragraph,
+or table-cell boundary. If the expected text, owned caret, range, cell, or
+document state cannot be verified, Hybrid stops safely. See
+[Delayed correction architecture](delayed-correction-architecture.md).
+Hybrid reconciles logical run offsets with validated Word story boundaries after
+each visible mutation. The only additional text projection allowed is source
+`--` becoming one Word typographic dash (`U+2013` or `U+2014`); other text or
+ownership drift remains fail-closed.
+
+When investigating a live synchronization stop, an opt-in trace can be written
+to a new JSONL file:
+
+```text
+autotype --file source.docx --target hybrid --hybrid-sync-trace sync.jsonl
+```
+
+The trace is live-Hybrid only, is not persisted in configuration, keeps at most
+512 bounded state records, and never overwrites an existing file. It records
+logical/Word boundary windows, selection and story positions, projection
+classification, text lengths/hashes, and short excerpts needed to diagnose the
+current run. Trace-write failures never replace the original Hybrid failure.
+The trace is diagnostic evidence, not permission to accept another Word
+AutoCorrect or automatic-numbering transformation.
+
+Inside a projected double hyphen, the boundary before the first logical `-`
+and the boundary after the second logical `-` map to physical Word positions.
+The boundary between the two logical characters is explicitly unaddressable;
+selection, deletion, backspace, and caret restoration through it stop safely.
 
 The default controls are `PAUSE` for pause/resume and `CTRL+PAUSE` for
 emergency stop. Values can be persisted as `hotkeys.pause` and `hotkeys.stop`
@@ -75,9 +101,23 @@ not the defaults because Word uses them for useful editing commands.
 ## Safety and recovery
 
 Hybrid attaches only to Word already running. It never launches, closes, quits,
-or saves Word; it does not modify global Word settings, use the clipboard,
+or saves Word; it does not permanently modify global Word settings, use the clipboard,
 automate Undo, use mouse coordinates, click the ribbon, or use image/UI
 automation for targeting.
+
+For the duration of a live Hybrid session only, AutoTyper temporarily disables
+Word's `AutoFormatAsYouTypeApplyNumberedLists` option and the text-replacement
+switches `Application.AutoCorrect.ReplaceText` and
+`Application.AutoCorrect.ReplaceTextFromSpellingChecker`. It also temporarily
+disables `Application.AutoCorrect.CorrectSentenceCaps` so Word does not rewrite
+the first character of a typed sentence. This prevents literal source text such
+as `1. Plain paragraphs`, intentional typos, and other owned text from being
+rewritten while it is typed. Each guarded value is captured before any Hybrid
+document mutation and restored exactly once after the complete session,
+including pause, emergency stop, and failure paths. Missing optional AutoCorrect
+members are recorded diagnostically; required option I/O failures fail safely.
+These settings are a temporary Hybrid safety measure, not supported Word
+automatic-rewrite behavior.
 
 If COM fails, the destination changes, or Word loses foreground focus, Hybrid
 stops before the next typing segment where possible and reports its last target.

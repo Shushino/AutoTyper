@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import sys
 from typing import Callable
 import zlib
 
 from .behaviour import apply_human_behaviour
-from .actions import KeyPress
+from .actions import KeyPress, Pause, TypeText
 from .config import TypingConfig
 from .config import DEFAULT_PAUSE_KEY, DEFAULT_STOP_KEY
 from .controller import RunController, RunResult, RunState
@@ -16,6 +17,13 @@ from .focus import FocusError, WordFocusGuard
 from .hybrid_model import HybridDocumentPlan, HybridParagraph, HybridTable
 from .hybrid_word import HybridWordAdapter, HybridWordError
 from .hotkeys import WindowsSuppressingHotkeyMonitor
+from .hybrid_corrections import (
+    DelayedCorrection,
+    HybridCorrectionStep,
+    LocalCorrection,
+    TypeSegment,
+    build_hybrid_run_plan,
+)
 
 
 class HybridRunError(RuntimeError):
@@ -67,33 +75,50 @@ class HybridRunner:
             context = self._adapter.preflight()
         except HybridWordError as exc:
             raise HybridRunError(self._failure_message(None, exc)) from exc
-        self._status("✓ Microsoft Word detected")
-        self._status("✓ Active document is editable")
-        self._status("✓ Caret is in the main document body")
-        self._status("[Hybrid mode] Building document structure...")
-        completed = 0
-        last: str | None = None
-        blocks = plan.blocks
-        for block_index, block in enumerate(blocks, start=1):
-            try:
-                if isinstance(block, HybridParagraph):
-                    last = f"paragraph {block_index}"
-                    self._adapter.prepare_paragraph(context, block)
-                    completed += self._type_paragraph(context, block, last, completed == 0)
-                    if block_index < len(blocks):
-                        self._adapter.advance_paragraph(context)
-                else:
-                    table = self._adapter.create_table(context, block)
-                    for row_index, row in enumerate(block.rows, start=1):
-                        for column_index, cell in enumerate(row, start=1):
-                            last = f"table {block_index}, cell {row_index},{column_index}"
-                            self._adapter.prepare_cell(context, table, row_index, column_index, cell)
-                            completed += self._type_paragraph(context, cell.paragraphs[0], last, completed == 0)
-                    if block_index < len(blocks):
-                        self._adapter.move_after_table(context, table)
-            except (HybridWordError, FocusError, HybridRunError, OSError) as exc:
-                raise HybridRunError(self._failure_message(last, exc)) from exc
-        return HybridRunResult(completed, last)
+        restore_session_options = getattr(self._adapter, "restore_session_options", None)
+        try:
+            self._status("✓ Microsoft Word detected")
+            self._status("✓ Active Word document is editable")
+            self._status("✓ Caret is in the main document body")
+            self._status("[Hybrid mode] Building document structure...")
+            completed = 0
+            last: str | None = None
+            blocks = plan.blocks
+            for block_index, block in enumerate(blocks, start=1):
+                try:
+                    if isinstance(block, HybridParagraph):
+                        last = f"paragraph {block_index}"
+                        self._adapter.prepare_paragraph(context, block)
+                        completed += self._type_paragraph(context, block, last, completed == 0)
+                        if block_index < len(blocks):
+                            self._adapter.advance_paragraph(context)
+                    else:
+                        table = self._adapter.create_table(context, block)
+                        for row_index, row in enumerate(block.rows, start=1):
+                            for column_index, cell in enumerate(row, start=1):
+                                last = f"table {block_index}, cell {row_index},{column_index}"
+                                self._adapter.prepare_cell(context, table, row_index, column_index, cell)
+                                completed += self._type_paragraph(context, cell.paragraphs[0], last, completed == 0)
+                        if block_index < len(blocks):
+                            self._adapter.move_after_table(context, table)
+                except (HybridWordError, FocusError, HybridRunError, OSError) as exc:
+                    raise HybridRunError(self._failure_message(last, exc)) from exc
+            return HybridRunResult(completed, last)
+        finally:
+            if restore_session_options is not None:
+                active_failure = sys.exc_info()[1]
+                try:
+                    restore_session_options(context)
+                except Exception as restore_failure:
+                    if active_failure is not None:
+                        try:
+                            active_failure.add_note(f"Hybrid session option restoration also failed: {restore_failure}")
+                        except Exception:
+                            pass
+                    else:
+                        raise HybridRunError(
+                            f"Hybrid session completed but Word option restoration failed: {restore_failure}"
+                        ) from restore_failure
 
     def _type_paragraph(self, context, paragraph: HybridParagraph, target: str, first: bool) -> int:
         completed = 0
@@ -104,15 +129,16 @@ class HybridRunner:
             if first and completed == 0:
                 self._run_focus_handoff()
             self._focus.ensure_word_foreground()
-            lease = self._capture_lease(context, target)
-            actions = apply_human_behaviour(
-                run_to_actions(run.text),
+            run_id = f"{target}, run {run_index}"
+            lease = self._capture_lease(context, run_id)
+            plan = build_hybrid_run_plan(
+                run.text,
+                run_id=run_id,
                 profile=self._profile,
-                wpm=self._config.words_per_minute,
                 typo_rate=self._typo_rate,
                 seed=_segment_seed(self._seed, target, run_index),
-                correction_policy="bounded_local",
             )
+            actions = self._render_run_plan(plan, run, target, run_index)
             self._validate_actions(actions)
             if completed == 0:
                 self._status(f"[Hybrid mode] Typing {target}...")
@@ -141,6 +167,50 @@ class HybridRunner:
                 raise HybridRunError("Hybrid typing was stopped by the emergency stop control.")
             completed += 1
         return completed
+
+    def _render_run_plan(self, plan, run, target: str, run_index: int) -> list[object]:
+        """Expand semantic events into controller-checkpointed Hybrid steps."""
+        actions: list[object] = []
+        correction_index = 0
+        prior_length_delta = 0
+        for event_index, event in enumerate(plan.events):
+            if isinstance(event, TypeSegment):
+                actions.extend(self._timed_text(event.text, target, run_index, event_index))
+            elif isinstance(event, Pause):
+                actions.append(event)
+            elif isinstance(event, LocalCorrection):
+                actions.extend(self._timed_text(event.wrong_text, target, run_index, event_index))
+                actions.extend(KeyPress("BACKSPACE") for _ in event.wrong_text)
+                actions.extend(self._timed_text(event.correct_text, target, run_index, event_index + 10000))
+            elif isinstance(event, DelayedCorrection):
+                correction_index += 1
+                correction = replace(
+                    event,
+                    target_start=event.target_start + prior_length_delta,
+                    target_end=event.target_end + prior_length_delta,
+                    return_offset=event.return_offset + prior_length_delta,
+                )
+                actions.append(HybridCorrectionStep("select", correction))
+                actions.append(HybridCorrectionStep("delete", correction))
+                actions.append(HybridCorrectionStep("prepare", correction))
+                actions.extend(self._timed_text(correction.correct_text, target, run_index, event_index + 20000 + correction_index))
+                actions.append(HybridCorrectionStep("restore", correction))
+                prior_length_delta += len(correction.correct_text) - len(correction.expected_wrong_text)
+            else:  # pragma: no cover - defensive guard
+                raise HybridRunError(f"Unknown Hybrid plan event: {type(event)!r}")
+        return actions
+
+    def _timed_text(self, text: str, target: str, run_index: int, event_index: int) -> list[object]:
+        if not text:
+            return []
+        return apply_human_behaviour(
+            [TypeText(text)],
+            profile=self._profile,
+            wpm=self._config.words_per_minute,
+            typo_rate=0.0,
+            seed=_segment_seed(self._seed, f"{target}:{event_index}", run_index),
+            correction_policy="immediate",
+        )
 
     def _run_focus_handoff(self) -> None:
         countdown = self._config.countdown_seconds
@@ -226,23 +296,51 @@ class _ResumeCheckedExecutor:
         self._resume_check = resume_check
         self._lease = lease
         self._run = run
+        self._selected_correction: DelayedCorrection | None = None
 
     def type_text(self, text: str) -> None:
         self._revalidate_if_needed()
         self._delegate.type_text(text)
         if self._lease is not None:
-            self._lease.record_text(text)
+            observe = getattr(self._adapter, "observe_typed_text", None)
+            if observe is not None:
+                observe(self._context, self._lease, text)
+            else:
+                self._lease.record_text(text)
 
     def press_key(self, key: str) -> None:
         self._revalidate_if_needed()
-        if self._lease is not None and key.upper() == "BACKSPACE":
-            self._lease.record_backspace()
         self._delegate.press_key(key)
+        if self._lease is not None and key.upper() == "BACKSPACE":
+            observe = getattr(self._adapter, "observe_trailing_backspace", None)
+            if observe is not None:
+                observe(self._context, self._lease)
+            else:
+                self._lease.record_backspace()
+
+    def execute_hybrid_correction_step(self, step: HybridCorrectionStep) -> None:
+        self._revalidate_if_needed()
+        if self._lease is None:
+            raise HybridRunError("Hybrid delayed correction requires an owned run lease.")
+        if step.phase == "select":
+            self._adapter.select_delayed_correction(self._context, self._lease, step.correction)
+            self._selected_correction = step.correction
+        elif step.phase == "delete":
+            self._adapter.delete_delayed_correction(self._context, self._lease, step.correction, self._delegate)
+            self._selected_correction = None
+        elif step.phase == "prepare":
+            self._adapter.prepare_run(self._context, self._run)
+        elif step.phase == "restore":
+            self._adapter.restore_delayed_correction(self._context, self._lease, step.correction)
+        else:  # pragma: no cover - defensive guard
+            raise HybridRunError(f"Unknown Hybrid correction phase: {step.phase!r}")
 
     def _revalidate_if_needed(self) -> None:
         if self._resume_check["required"]:
             self._focus.ensure_word_foreground()
-            if self._lease is not None:
+            if self._lease is not None and self._selected_correction is not None:
+                self._adapter.resume_delayed_selection(self._context, self._lease, self._selected_correction)
+            elif self._lease is not None:
                 self._adapter.resume_run(self._context, self._lease, self._run)
             else:
                 self._adapter.revalidate(self._context)

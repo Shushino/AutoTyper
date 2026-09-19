@@ -4,9 +4,8 @@ AutoType is a Windows-only Python project for controlled keyboard automation.
 
 ## Current Milestone
 
-M14.11.2 is the current shipped checkpoint. It preserves the original keyboard
-target, the native Word target, and the experimental Hybrid target while adding
-bounded-local Hybrid corrections and persistent hotkey settings.
+M15 extends the experimental Hybrid target with bounded delayed correction
+while preserving the original keyboard target and native Word target.
 
 Action flow:
 
@@ -111,7 +110,8 @@ spacing; logical single-level bullet and numbered lists; and rectangular,
 unmerged tables with deterministic visible borders. Direct run-level support
 includes bold, italic, underline, font name, point size, explicit RGB colour,
 superscript, subscript, and strikethrough. Hybrid also provides human timing,
-pause/resume, emergency stop, and bounded-local immediate typo correction.
+pause/resume, emergency stop, and bounded delayed typo correction inside one
+source run.
 See
 [Hybrid mode](docs/hybrid-mode.md) for prerequisites, recovery, and limits.
 
@@ -230,9 +230,10 @@ not reconstruct theme or automatic font colours, custom styles/templates,
 advanced typography, sections/page setup, shapes, text boxes, comments,
 tracked changes, macros, bookmarks, or arbitrary layout fidelity.
 
-Hybrid corrections are bounded to the active text run. Delayed corrections,
-word navigation, selection-based replacement, and corrections crossing run,
-paragraph, or table-cell boundaries are not implemented. Hybrid does not use
+Hybrid corrections are bounded to the active text run. A delayed correction can
+select and visibly replace one verified wrong word through a COM-bounded target,
+but never crosses run, paragraph, or table-cell boundaries and never sends
+keyboard navigation or selection shortcuts. Hybrid does not use
 the clipboard, mouse coordinates, ribbon automation, image recognition,
 automatic saving, or automatic rollback. If it stops after a partial document
 change, inspect the document and use Word's Undo (`Ctrl+Z`) manually.
@@ -255,5 +256,6 @@ Shipped through M14.11.2:
 
 Future work:
 
-- Optional M14.12: delayed/navigation-based Hybrid typo correction, subject to a safe bounded-caret design
+- M15: bounded delayed Hybrid correction with an owned-run ledger, visible
+  correction, and fail-closed caret restoration
 - PPTX support remains future design work

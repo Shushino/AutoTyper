@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import math
 import os
+import hashlib
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
+from .hybrid_corrections import DelayedCorrection
 from .hybrid_model import HybridCell, HybridParagraph, HybridRun, HybridTable
 from .word import WordPreflightError, _load_active_object, _selection_is_in_table
 
@@ -18,11 +22,104 @@ class HybridWordError(RuntimeError):
     pass
 
 
+class HybridSyncTrace:
+    """Bounded, opt-in diagnostics for live Hybrid ownership failures."""
+
+    _MAX_EVENTS = 512
+    _MAX_EXCERPT = 160
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.expanduser()
+        self._events: list[dict[str, object]] = []
+        self._flushed = False
+
+    @staticmethod
+    def _text_details(value: str, *, include_excerpt: bool) -> dict[str, object]:
+        details: dict[str, object] = {
+            "length": len(value),
+            "sha256": hashlib.sha256(value.encode("utf-8")).hexdigest(),
+        }
+        if include_excerpt:
+            if len(value) <= HybridSyncTrace._MAX_EXCERPT:
+                excerpt = value
+            else:
+                half = HybridSyncTrace._MAX_EXCERPT // 2
+                excerpt = value[:half] + "…" + value[-half:]
+            details["excerpt"] = excerpt
+        return details
+
+    @staticmethod
+    def _tail_text_details(value: str) -> dict[str, object]:
+        details = HybridSyncTrace._text_details(value, include_excerpt=False)
+        details["excerpt"] = value[-40:]
+        return details
+
+    def record(self, event: str, *, lease: "HybridRunLease | None" = None, actual: str | None = None,
+               expected: str | None = None, selection: object | None = None, error: str | None = None,
+               phase: str | None = None, **fields: object) -> None:
+        if len(self._events) >= self._MAX_EVENTS:
+            self._events.pop(0)
+        item: dict[str, object] = {"event": event}
+        if phase is not None:
+            item["phase"] = phase
+        include_excerpt = event.endswith("failed") or fields.get("projection") in {"dash", "line-break", "dash+line-break"}
+        if lease is not None:
+            offset = lease.logical_offset
+            item["target"] = lease.target
+            item["logical_offset"] = offset
+            item["logical_length"] = len(lease.rendered_text)
+            item["mapped_word_caret"] = lease.logical_caret
+            if offset is not None and lease.word_boundaries is not None:
+                lo = max(0, offset - 3)
+                hi = min(len(lease.word_boundaries), offset + 4)
+                item["boundary_window"] = [
+                    {"logical": index, "word": lease.word_boundaries[index]}
+                    for index in range(lo, hi)
+                ]
+            item["logical_text"] = self._text_details(lease.rendered_text, include_excerpt=include_excerpt)
+        if selection is not None:
+            try:
+                item["selection"] = {
+                    "start": int(selection.Start),
+                    "end": int(selection.End),
+                    "story": int(selection.StoryType),
+                }
+            except Exception:
+                item["selection"] = "unavailable"
+        if actual is not None:
+            item["word_text"] = self._text_details(actual, include_excerpt=include_excerpt)
+        if expected is not None:
+            item["expected_text"] = self._text_details(expected, include_excerpt=include_excerpt)
+        if error is not None:
+            item["error"] = error
+        item.update(fields)
+        self._events.append(item)
+
+    def flush(self, *, outcome: str, error: str | None = None) -> None:
+        if self._flushed:
+            return
+        self._flushed = True
+        payload = [{"schema": "autotype.hybrid.sync.v1", "outcome": outcome, "error": error}]
+        payload.extend(self._events)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("x", encoding="utf-8", newline="\n") as stream:
+                for item in payload:
+                    stream.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+        except Exception:
+            # Diagnostics must never replace the original Hybrid result.
+            return
+
+
 @dataclass(frozen=True, slots=True)
 class HybridWordContext:
     application: object
     document: object
     selection: object
+    numbered_list_autoformat_original: bool | None = None
+    autocorrect_replace_text_original: bool | None = None
+    autocorrect_replace_spelling_original: bool | None = None
+    autocorrect_correct_sentence_caps_original: bool | None = None
 
 
 @dataclass(slots=True)
@@ -35,19 +132,105 @@ class HybridRunLease:
     logical_caret: int
     rendered_text: str = ""
     cell_start: int | None = None
+    logical_offset: int | None = None
+    word_boundaries: list[int | None] | None = None
+    observed_word_text: str = ""
 
-    def record_text(self, text: str) -> None:
+    def __post_init__(self) -> None:
+        if self.logical_offset is None:
+            self.logical_offset = self.logical_caret - self.run_start
+        if not 0 <= self.logical_offset <= len(self.rendered_text):
+            raise HybridWordError("Hybrid lease logical caret is outside the owned text.")
+        if self.word_boundaries is None:
+            self.word_boundaries = [self.run_start + index for index in range(len(self.rendered_text) + 1)]
+        if len(self.word_boundaries) != len(self.rendered_text) + 1:
+            raise HybridWordError("Hybrid lease Word-boundary map is inconsistent with the owned text.")
+        defined = [position for position in self.word_boundaries if position is not None]
+        if any(right < left for left, right in zip(defined, defined[1:])):
+            raise HybridWordError("Hybrid lease Word-boundary map is not monotonic.")
+        self.logical_caret = self.word_position(self.logical_offset)
+
+    def word_position(self, offset: int) -> int:
+        if not 0 <= offset <= len(self.rendered_text):
+            raise HybridWordError("Hybrid logical offset left the owned run.")
+        assert self.word_boundaries is not None
+        position = self.word_boundaries[offset]
+        if position is None:
+            raise HybridWordError("Hybrid logical boundary falls inside a compressed Word dash.")
+        return position
+
+    def _record_one(self, character: str, observed_caret: int | None = None) -> None:
+        assert self.logical_offset is not None
+        assert self.word_boundaries is not None
+        offset = self.logical_offset
+        before_word_caret = self.word_position(offset)
+        if observed_caret is None:
+            observed_caret = before_word_caret + 1
+        if observed_caret < before_word_caret:
+            raise HybridWordError("Hybrid Word caret moved backwards while typing.")
+        physical_delta = observed_caret - before_word_caret
+        self.rendered_text = self.rendered_text[:offset] + character + self.rendered_text[offset:]
+        self.word_boundaries = (
+            self.word_boundaries[: offset + 1]
+            + [observed_caret]
+            + [None if position is None else position + physical_delta for position in self.word_boundaries[offset + 1 :]]
+        )
+        self.logical_offset += 1
+        self.logical_caret = observed_caret
+
+    def record_text(self, text: str, observed_caret: int | None = None) -> None:
         normalized = _normalize_word_text(text)
-        self.rendered_text += normalized
-        self.logical_caret += len(normalized)
+        if observed_caret is not None and len(normalized) != 1:
+            raise HybridWordError("Hybrid observed typing must advance one logical character at a time.")
+        for character in normalized:
+            self._record_one(character, observed_caret if len(normalized) == 1 else None)
 
     def record_backspace(self) -> None:
-        if self.logical_caret <= self.run_start or not self.rendered_text:
+        assert self.logical_offset is not None
+        assert self.word_boundaries is not None
+        if self.logical_offset <= 0 or not self.rendered_text:
             raise HybridWordError(
                 f"Hybrid backspace would leave the owned run at {self.target!r}."
             )
+        if self.word_boundaries[-2] is None:
+            raise HybridWordError("Hybrid backspace would split a compressed Word dash.")
         self.rendered_text = self.rendered_text[:-1]
-        self.logical_caret -= 1
+        self.word_boundaries.pop()
+        self.logical_offset -= 1
+        self.logical_caret = self.word_boundaries[self.logical_offset]
+
+    def delete_span(self, start_offset: int, end_offset: int, expected_text: str) -> None:
+        assert self.logical_offset is not None
+        assert self.word_boundaries is not None
+        if not 0 <= start_offset < end_offset <= len(self.rendered_text):
+            raise HybridWordError("Hybrid correction range left the owned run.")
+        if self.rendered_text[start_offset:end_offset] != expected_text:
+            raise HybridWordError("Hybrid correction text no longer matches the owned run.")
+        word_start = self.word_position(start_offset)
+        word_end = self.word_position(end_offset)
+        physical_delta = word_end - word_start
+        self.rendered_text = self.rendered_text[:start_offset] + self.rendered_text[end_offset:]
+        self.word_boundaries = (
+            self.word_boundaries[: start_offset + 1]
+            + [None if position is None else position - physical_delta for position in self.word_boundaries[end_offset + 1 :]]
+        )
+        self.logical_offset = start_offset
+        self.logical_caret = self.word_position(start_offset)
+
+    def restore_caret(self, offset: int) -> None:
+        assert self.word_boundaries is not None
+        if not 0 <= offset <= len(self.rendered_text):
+            raise HybridWordError("Hybrid correction return position left the owned run.")
+        self.logical_offset = offset
+        self.logical_caret = self.word_position(offset)
+
+
+@dataclass(frozen=True, slots=True)
+class _WordProjection:
+    raw_text: str
+    boundaries: list[int | None]
+    projected: bool
+    kind: str
 
 
 class HybridWordAdapter:
@@ -55,9 +238,27 @@ class HybridWordAdapter:
     _WD_NO_PROTECTION = -1
     _WD_COLLAPSE_END = 0
 
-    def __init__(self, *, active_object: Callable[[str], object] | None = None) -> None:
+    def __init__(self, *, active_object: Callable[[str], object] | None = None,
+                 sync_trace: HybridSyncTrace | None = None) -> None:
         self._active_object = active_object
         self._active_list_group_id: int | None = None
+        self._sync_trace = sync_trace
+        self._restored_session_ids: set[int] = set()
+
+    def _trace(self, event: str, *, lease: HybridRunLease | None = None, actual: str | None = None,
+               expected: str | None = None, selection: object | None = None, error: Exception | None = None,
+               phase: str | None = None, **fields: object) -> None:
+        if self._sync_trace is not None:
+            self._sync_trace.record(
+                event,
+                lease=lease,
+                actual=actual,
+                expected=expected,
+                selection=selection,
+                error=None if error is None else str(error),
+                phase=phase,
+                **fields,
+            )
 
     def preflight(self) -> HybridWordContext:
         if os.name != "nt":
@@ -96,8 +297,112 @@ class HybridWordAdapter:
             raise
         except Exception as exc:
             raise HybridWordError("Could not validate the active Word destination.") from exc
+        options = None
+        autocorrect = None
+        captured: list[tuple[object, str, bool]] = []
+        try:
+            options = application.Options
+            autocorrect = application.AutoCorrect
+            # Capture every selected value before changing any of them.  The
+            # numbered-list option remains required; the two AutoCorrect
+            # switches are optional only when the COM member is absent.
+            try:
+                original_numbered_lists = bool(options.AutoFormatAsYouTypeApplyNumberedLists)
+            except Exception as exc:
+                raise HybridWordError(
+                    "Could not disable Word's numbered-list AutoFormat-as-you-type option before Hybrid mutation."
+                ) from exc
+            original_replace_text = self._capture_optional_session_option(
+                autocorrect, "ReplaceText"
+            )
+            original_replace_spelling = self._capture_optional_session_option(
+                autocorrect, "ReplaceTextFromSpellingChecker"
+            )
+            try:
+                original_sentence_caps = bool(autocorrect.CorrectSentenceCaps)
+            except Exception as exc:
+                raise HybridWordError(
+                    "Could not read Word's sentence-capitalization AutoCorrect option before Hybrid mutation."
+                ) from exc
+        except HybridWordError:
+            raise
+        except Exception as exc:
+            raise HybridWordError(
+                "Could not read Word's Hybrid session options before document mutation."
+            ) from exc
+
+        captured.append((options, "AutoFormatAsYouTypeApplyNumberedLists", original_numbered_lists))
+        if original_replace_text is not None:
+            captured.append((autocorrect, "ReplaceText", original_replace_text))
+        if original_replace_spelling is not None:
+            captured.append((autocorrect, "ReplaceTextFromSpellingChecker", original_replace_spelling))
+        captured.append((autocorrect, "CorrectSentenceCaps", original_sentence_caps))
+        try:
+            for owner, name, _ in captured:
+                setattr(owner, name, False)
+                if bool(getattr(owner, name)):
+                    raise RuntimeError(f"Word did not disable {name}")
+        except Exception as exc:
+            rollback_failures: list[str] = []
+            for owner, name, original in reversed(captured):
+                try:
+                    setattr(owner, name, original)
+                    if bool(getattr(owner, name)) != original:
+                        raise RuntimeError(f"Word did not restore {name}")
+                except Exception as rollback_failure:
+                    rollback_failures.append(f"{name}: {rollback_failure}")
+            failure = HybridWordError(
+                "Could not disable Word's Hybrid AutoCorrect/AutoFormat session options before Hybrid mutation."
+            )
+            if rollback_failures:
+                failure.add_note("Hybrid preflight option rollback also failed: " + "; ".join(rollback_failures))
+            raise failure from exc
         self._active_list_group_id = None
-        return HybridWordContext(application, document, selection)
+        return HybridWordContext(
+            application,
+            document,
+            selection,
+            original_numbered_lists,
+            original_replace_text,
+            original_replace_spelling,
+            original_sentence_caps,
+        )
+
+    def restore_session_options(self, context: HybridWordContext) -> None:
+        """Restore every captured Word option changed for the complete session."""
+        context_id = id(context)
+        if context_id in self._restored_session_ids:
+            return
+        self._restored_session_ids.add(context_id)
+        options = context.application.Options
+        autocorrect = context.application.AutoCorrect
+        values = (
+            (options, "AutoFormatAsYouTypeApplyNumberedLists", context.numbered_list_autoformat_original),
+            (autocorrect, "ReplaceText", context.autocorrect_replace_text_original),
+            (autocorrect, "ReplaceTextFromSpellingChecker", context.autocorrect_replace_spelling_original),
+            (autocorrect, "CorrectSentenceCaps", context.autocorrect_correct_sentence_caps_original),
+        )
+        failures: list[str] = []
+        for owner, name, original in values:
+            if original is None:
+                continue
+            try:
+                setattr(owner, name, original)
+                if bool(getattr(owner, name)) != original:
+                    raise RuntimeError(f"Word did not restore {name}")
+            except Exception as exc:
+                failures.append(f"{name}: {exc}")
+        if failures:
+            raise HybridWordError("Could not restore Word's Hybrid session options: " + "; ".join(failures))
+
+    def _capture_optional_session_option(self, owner: object, name: str) -> bool | None:
+        try:
+            return bool(getattr(owner, name))
+        except AttributeError:
+            self._trace("session-option-unavailable", option=name, phase="preflight")
+            return None
+        except Exception as exc:
+            raise HybridWordError(f"Could not read Word AutoCorrect option {name} before Hybrid mutation.") from exc
 
     def prepare_paragraph(self, context: HybridWordContext, paragraph: HybridParagraph) -> None:
         selection = self._selection(context)
@@ -160,27 +465,272 @@ class HybridWordAdapter:
             raise HybridWordError("Could not capture the owned hybrid run position.") from exc
 
     def resume_run(self, context: HybridWordContext, lease: HybridRunLease, run: HybridRun) -> None:
+        self._validate_owned_lease(context, lease)
+        self.prepare_run(context, run)
+
+    def validate_owned_lease(self, context: HybridWordContext, lease: HybridRunLease) -> None:
+        """Validate the current collapsed caret and raw owned text before typing."""
+        self._validate_owned_lease(context, lease)
+
+    def _validate_owned_lease(self, context: HybridWordContext, lease: HybridRunLease) -> None:
         selection = self._selection(context)
         try:
-            if bool(context.document.ReadOnly) or int(context.document.ProtectionType) != self._WD_NO_PROTECTION:
-                raise HybridWordError("The active Word document is no longer editable.")
-            if int(selection.StoryType) != self._WD_MAIN_TEXT_STORY:
-                raise HybridWordError("The hybrid typing target is no longer in the main document body.")
+            self._validate_context(context, selection)
             if int(selection.Start) != int(selection.End):
                 raise HybridWordError("Hybrid resume stopped because Word has a non-collapsed selection.")
-            if int(selection.Start) != lease.logical_caret:
+            if int(selection.Start) != lease.word_position(lease.logical_offset or 0):
                 raise HybridWordError("Hybrid resume stopped because the Word caret moved outside the owned run.")
+            self._validate_owned_text(context, selection, lease, strict_snapshot=True)
+        except HybridWordError as exc:
+            self._trace("owned-lease-failed", lease=lease, selection=selection, error=exc, phase="resume")
+            raise
+        except Exception as exc:
+            failure = HybridWordError("Could not verify the owned hybrid caret after pause.")
+            self._trace("owned-lease-failed", lease=lease, selection=selection, error=failure, phase="resume")
+            raise failure from exc
+
+    def _validate_context(self, context: HybridWordContext, selection: object) -> None:
+        if bool(context.document.ReadOnly) or int(context.document.ProtectionType) != self._WD_NO_PROTECTION:
+            raise HybridWordError("The active Word document is no longer editable.")
+        if int(selection.StoryType) != self._WD_MAIN_TEXT_STORY:
+            raise HybridWordError("The hybrid typing target is no longer in the main document body.")
+
+    def _validate_owned_text(
+        self,
+        context: HybridWordContext,
+        selection: object,
+        lease: HybridRunLease,
+        *,
+        strict_snapshot: bool,
+    ) -> str:
+        if lease.cell_start is not None:
+            if not _selection_is_in_table(selection) or self._cell_start(selection) != lease.cell_start:
+                raise HybridWordError("Hybrid resume stopped because the active table cell changed.")
+        end = lease.word_position(len(lease.rendered_text))
+        owned_range = context.document.Range(lease.run_start, end)
+        story_type = getattr(owned_range, "StoryType", self._WD_MAIN_TEXT_STORY)
+        if int(story_type) != self._WD_MAIN_TEXT_STORY:
+            raise HybridWordError("The owned hybrid range is outside the main document body.")
+        raw_actual = str(owned_range.Text)
+        actual = _normalize_word_text(raw_actual)
+        if strict_snapshot and lease.observed_word_text and raw_actual != lease.observed_word_text:
+            raise HybridWordError("Hybrid resume stopped because the owned run text changed.")
+        try:
+            projection = _align_word_text(raw_actual, lease.rendered_text, lease.run_start)
+        except HybridWordError:
+            raise HybridWordError("Hybrid typing stopped because the owned run text changed.")
+        lease.observed_word_text = raw_actual
+        self._trace(
+            "owned-text-validated",
+            lease=lease,
+            actual=raw_actual,
+            expected=lease.rendered_text,
+            selection=selection,
+            phase="validation",
+            projection=projection.kind,
+            strict_snapshot=strict_snapshot,
+        )
+        return actual
+
+    def _reconcile_owned_text(self, context: HybridWordContext, lease: HybridRunLease) -> None:
+        selection = self._selection(context)
+        raw_actual: str | None = None
+        observed_word_caret: int | None = None
+        try:
+            self._validate_context(context, selection)
+            if int(selection.Start) != int(selection.End):
+                raise HybridWordError("Hybrid typing stopped because Word has an unexpected selection.")
+            observed_word_caret = int(selection.Start)
             if lease.cell_start is not None:
                 if not _selection_is_in_table(selection) or self._cell_start(selection) != lease.cell_start:
-                    raise HybridWordError("Hybrid resume stopped because the active table cell changed.")
-            rendered = context.document.Range(lease.run_start, lease.logical_caret).Text
-            if _normalize_word_text(rendered) != lease.rendered_text:
-                raise HybridWordError("Hybrid resume stopped because the owned run text changed.")
+                    raise HybridWordError("Hybrid typing stopped because the active table cell changed.")
+            logical_offset = lease.logical_offset
+            if logical_offset is None:
+                raise HybridWordError("Hybrid lease has no logical caret.")
+            if logical_offset == len(lease.rendered_text):
+                end = int(selection.Start)
+            else:
+                end = lease.word_position(len(lease.rendered_text))
+            owned_range = context.document.Range(lease.run_start, end)
+            story_type = getattr(owned_range, "StoryType", self._WD_MAIN_TEXT_STORY)
+            if int(story_type) != self._WD_MAIN_TEXT_STORY:
+                raise HybridWordError("The owned hybrid range is outside the main document body.")
+            raw_actual = str(owned_range.Text)
+            projection = _align_word_text(raw_actual, lease.rendered_text, lease.run_start)
+            if int(owned_range.End) != projection.boundaries[-1]:
+                raise HybridWordError("Hybrid Word range positions could not be aligned safely.")
+            lease.word_boundaries = projection.boundaries
+            lease.observed_word_text = raw_actual
+            mapped_caret = lease.word_position(logical_offset)
+            if mapped_caret != int(selection.Start):
+                raise HybridWordError("Hybrid typing stopped because Word's caret left the owned boundary.")
+            self._trace(
+                "owned-text-reconciled",
+                lease=lease,
+                actual=raw_actual,
+                expected=lease.rendered_text,
+                selection=selection,
+                phase="reconcile",
+                projection=projection.kind,
+            )
+        except HybridWordError as exc:
+            fields: dict[str, object] = {}
+            if raw_actual is not None:
+                comparison = _reconciliation_comparison(lease.rendered_text, raw_actual)
+                fields["reconciliation_comparison"] = comparison
+                fields["projection"] = comparison["projection"]
+            if observed_word_caret is not None:
+                fields["observed_word_caret"] = observed_word_caret
+            self._trace(
+                "owned-text-reconcile-failed",
+                lease=lease,
+                actual=raw_actual,
+                expected=lease.rendered_text,
+                selection=selection,
+                error=exc,
+                phase="reconcile",
+                **fields,
+            )
+            raise
+        except Exception as exc:
+            fields = {}
+            if raw_actual is not None:
+                comparison = _reconciliation_comparison(lease.rendered_text, raw_actual)
+                fields["reconciliation_comparison"] = comparison
+                fields["projection"] = comparison["projection"]
+            if observed_word_caret is not None:
+                fields["observed_word_caret"] = observed_word_caret
+            self._trace(
+                "owned-text-reconcile-failed",
+                lease=lease,
+                actual=raw_actual,
+                expected=lease.rendered_text,
+                selection=selection,
+                error=exc,
+                phase="reconcile",
+                **fields,
+            )
+            raise HybridWordError("Could not reconcile the owned hybrid text with Word.") from exc
+
+    def select_delayed_correction(
+        self, context: HybridWordContext, lease: HybridRunLease, correction: DelayedCorrection
+    ) -> None:
+        """Select one verified wrong-word range without keyboard navigation."""
+        self._validate_owned_lease(context, lease)
+        if correction.run_id != lease.target:
+            raise HybridWordError("Hybrid correction does not belong to the active run.")
+        try:
+            start = lease.word_position(correction.target_start)
+            end = lease.word_position(correction.target_end)
+            if start < lease.run_start or end > lease.word_position(len(lease.rendered_text)):
+                raise HybridWordError("Hybrid correction range leaves the owned run.")
+            target = context.document.Range(start, end)
+            if int(target.StoryType) != self._WD_MAIN_TEXT_STORY:
+                raise HybridWordError("Hybrid correction target is outside the main document body.")
+            if not _word_text_matches(str(target.Text), correction.expected_wrong_text):
+                raise HybridWordError("Hybrid correction stopped because the expected wrong text changed.")
+            if lease.cell_start is not None:
+                selection = self._selection(context)
+                cell_range = selection.Range.Cells.Item(1).Range
+                cell_start, cell_end = int(cell_range.Start), int(cell_range.End) - 1
+                if not cell_start <= start < end <= cell_end:
+                    raise HybridWordError("Hybrid correction range leaves the owned table cell.")
+            target.Select()
+            selection = self._selection(context)
+            if int(selection.Start) != start or int(selection.End) != end:
+                raise HybridWordError("Hybrid correction stopped because Word selected an unexpected range.")
         except HybridWordError:
             raise
         except Exception as exc:
-            raise HybridWordError("Could not verify the owned hybrid caret after pause.") from exc
-        self.prepare_run(context, run)
+            raise HybridWordError("Could not select the verified hybrid correction target.") from exc
+
+    def delete_delayed_correction(
+        self, context: HybridWordContext, lease: HybridRunLease, correction: DelayedCorrection, executor: object
+    ) -> None:
+        """Delete the currently selected target through one visible Backspace."""
+        selection = self._selection(context)
+        try:
+            start = lease.word_position(correction.target_start)
+            end = lease.word_position(correction.target_end)
+            if int(selection.Start) != start or int(selection.End) != end:
+                raise HybridWordError("Hybrid correction selection changed before deletion.")
+            if not _word_text_matches(str(selection.Text), correction.expected_wrong_text):
+                raise HybridWordError("Hybrid correction selection text changed before deletion.")
+            executor.press_key("BACKSPACE")
+            lease.delete_span(correction.target_start, correction.target_end, correction.expected_wrong_text)
+            self._reconcile_owned_text(context, lease)
+        except HybridWordError:
+            raise
+        except Exception as exc:
+            raise HybridWordError("Could not visibly delete the verified hybrid correction target.") from exc
+
+    def resume_delayed_selection(
+        self, context: HybridWordContext, lease: HybridRunLease, correction: DelayedCorrection
+    ) -> None:
+        """Revalidate an intentional correction selection after a pause."""
+        try:
+            self.revalidate(context)
+            self._validate_owned_text(context, self._selection(context), lease, strict_snapshot=True)
+            start = lease.word_position(correction.target_start)
+            end = lease.word_position(correction.target_end)
+            selection = self._selection(context)
+            if int(selection.Start) != start or int(selection.End) != end:
+                raise HybridWordError("Hybrid correction selection changed while paused.")
+            if not _word_text_matches(str(selection.Text), correction.expected_wrong_text):
+                raise HybridWordError("Hybrid correction target changed while paused.")
+            if lease.cell_start is not None:
+                cell_range = selection.Range.Cells.Item(1).Range
+                cell_start, cell_end = int(cell_range.Start), int(cell_range.End) - 1
+                if not cell_start <= start < end <= cell_end:
+                    raise HybridWordError("Hybrid correction selection left the owned table cell.")
+        except HybridWordError:
+            raise
+        except Exception as exc:
+            raise HybridWordError("Could not verify the selected hybrid correction after pause.") from exc
+
+    def restore_delayed_correction(
+        self, context: HybridWordContext, lease: HybridRunLease, correction: DelayedCorrection
+    ) -> None:
+        """Return to the verified continuation point after visible retyping."""
+        delta = len(correction.correct_text) - len(correction.expected_wrong_text)
+        offset = correction.return_offset + delta
+        try:
+            if not 0 <= offset <= len(lease.rendered_text):
+                raise HybridWordError("Hybrid correction return position leaves the owned run.")
+            self._validate_owned_text(context, self._selection(context), lease, strict_snapshot=False)
+            selection = self._selection(context)
+            word_position = lease.word_position(offset)
+            selection.SetRange(word_position, word_position)
+            if int(selection.Start) != word_position or int(selection.End) != word_position:
+                raise HybridWordError("Hybrid correction stopped because Word could not restore the owned caret.")
+            lease.restore_caret(offset)
+        except HybridWordError:
+            raise
+        except Exception as exc:
+            raise HybridWordError("Could not restore the hybrid correction caret.") from exc
+
+    def observe_typed_text(self, context: HybridWordContext, lease: HybridRunLease, text: str) -> None:
+        """Record text using Word's observed caret when it is available."""
+        selection = self._selection(context)
+        self._trace(
+            "typed-text-observed",
+            lease=lease,
+            selection=selection,
+            phase="typing",
+            typed_length=len(text),
+            observed_word_caret=int(selection.Start),
+        )
+        try:
+            lease.record_text(text, observed_caret=int(selection.Start))
+            self._reconcile_owned_text(context, lease)
+        except HybridWordError as exc:
+            self._trace("typed-text-failed", lease=lease, selection=selection, error=exc, phase="typing")
+            raise
+
+    def observe_trailing_backspace(self, context: HybridWordContext, lease: HybridRunLease) -> None:
+        """Record an ordinary trailing Backspace after Word has processed it."""
+        lease.record_backspace()
+        self._reconcile_owned_text(context, lease)
 
     @staticmethod
     def _word_color(rgb: int) -> int:
@@ -361,3 +911,165 @@ class HybridWordAdapter:
 def _normalize_word_text(text: str) -> str:
     """Normalize keyboard line breaks to Word's paragraph-mark representation."""
     return text.replace("\r\n", "\r").replace("\n", "\r")
+
+
+def _word_units(text: str) -> list[tuple[str, int]]:
+    """Return normalized comparison units and their physical character widths."""
+    units: list[tuple[str, int]] = []
+    index = 0
+    while index < len(text):
+        if text.startswith("\r\n", index):
+            units.append(("\r", 2))
+            index += 2
+        elif text[index] == "\n":
+            units.append(("\r", 1))
+            index += 1
+        else:
+            units.append((text[index], 1))
+            index += 1
+    return units
+
+
+def _align_word_text(actual: str, expected: str, run_start: int) -> _WordProjection:
+    """Align actual Word text to logical text using only the approved projections."""
+    actual_units = _word_units(actual)
+    expected_units = _word_units(expected)
+    boundaries: list[int | None] = [run_start]
+    actual_index = expected_index = 0
+    physical_position = run_start
+    used_dash = used_line_break = False
+
+    while expected_index < len(expected_units):
+        if actual_index >= len(actual_units):
+            raise HybridWordError("Hybrid typing stopped because the owned run text changed.")
+        actual_character, actual_width = actual_units[actual_index]
+        expected_character, _ = expected_units[expected_index]
+        if actual_character == expected_character:
+            physical_position += actual_width
+            boundaries.append(physical_position)
+            if actual_width != 1:
+                used_line_break = True
+            actual_index += 1
+            expected_index += 1
+            continue
+        if (
+            expected_index + 1 < len(expected_units)
+            and expected_units[expected_index][0] == "-"
+            and expected_units[expected_index + 1][0] == "-"
+            and actual_character in {"\u2013", "\u2014"}
+        ):
+            used_dash = True
+            physical_position += actual_width
+            boundaries.append(None)
+            boundaries.append(physical_position)
+            actual_index += 1
+            expected_index += 2
+            continue
+        raise HybridWordError("Hybrid typing stopped because the owned run text changed.")
+
+    if actual_index != len(actual_units):
+        raise HybridWordError("Hybrid typing stopped because the owned run text changed.")
+    if len(boundaries) != len(expected) + 1:
+        raise HybridWordError("Hybrid projection produced an inconsistent Word-boundary map.")
+    if used_dash and used_line_break:
+        kind = "dash+line-break"
+    elif used_dash:
+        kind = "dash"
+    elif used_line_break:
+        kind = "line-break"
+    else:
+        kind = "exact"
+    return _WordProjection(actual, boundaries, used_dash or used_line_break, kind)
+
+
+def _reconciliation_comparison(expected_logical: str, actual_word: str) -> dict[str, object]:
+    """Build bounded, non-authoritative evidence for a failed text alignment."""
+    expected = _normalize_word_text(expected_logical)
+    actual = _normalize_word_text(actual_word)
+    actual_units = _word_units(actual)
+    expected_units = _word_units(expected)
+    actual_index = 0
+    projected: list[str] = []
+    used_dash = used_line_break = False
+    expected_index = 0
+    while expected_index < len(expected_units):
+        expected_character, _ = expected_units[expected_index]
+        if actual_index < len(actual_units):
+            actual_character, _ = actual_units[actual_index]
+            if actual_character == expected_character:
+                projected.append(actual_character)
+                actual_index += 1
+                if expected_character == "\r":
+                    used_line_break = True
+                expected_index += 1
+                continue
+            if (
+                expected_index + 1 < len(expected_units)
+                and expected_units[expected_index][0] == "-"
+                and expected_units[expected_index + 1][0] == "-"
+                and actual_character in {"\u2013", "\u2014"}
+            ):
+                projected.append(actual_character)
+                used_dash = True
+                actual_index += 1
+                expected_index += 2
+                continue
+        projected.append(expected_character)
+        expected_index += 1
+    projected_text = "".join(projected)
+    if used_dash and used_line_break:
+        projection = "dash+line-break"
+    elif used_dash:
+        projection = "dash"
+    elif used_line_break:
+        projection = "line-break"
+    else:
+        projection = "exact"
+
+    def character(value: str, index: int | None) -> dict[str, object]:
+        if index is None or index < 0 or index >= len(value):
+            return {"index": None, "character": None, "codepoint": None}
+        item = value[index]
+        return {"index": index, "character": item, "codepoint": f"U+{ord(item):04X}"}
+
+    first = min(len(projected_text), len(actual))
+    for index in range(first):
+        if projected_text[index] != actual[index]:
+            first = index
+            break
+    else:
+        first = first if len(projected_text) != len(actual) else None
+    if first is None:
+        last = None
+    else:
+        last = min(len(projected_text), len(actual)) - 1
+        while last >= first and projected_text[last] == actual[last]:
+            last -= 1
+        if last < first:
+            last = max(len(projected_text), len(actual)) - 1
+    return {
+        "logical_length": len(expected),
+        "projected_word_length": len(projected_text),
+        "actual_word_length": len(actual),
+        "expected_logical": HybridSyncTrace._tail_text_details(expected),
+        "expected_projected_word": HybridSyncTrace._tail_text_details(projected_text),
+        "actual_word": HybridSyncTrace._tail_text_details(actual),
+        "first_difference": {
+            "projected": character(projected_text, first),
+            "actual": character(actual, first),
+        },
+        "last_difference": {
+            "projected": character(projected_text, last),
+            "actual": character(actual, last),
+        },
+        "projection": projection,
+    }
+
+
+def _word_text_matches(actual: str, expected: str) -> bool:
+    """Compare owned text with only the explicit Word double-hyphen projection."""
+    try:
+        _align_word_text(actual, _normalize_word_text(expected), 0)
+    except HybridWordError:
+        return False
+    return True

@@ -27,7 +27,7 @@ from .hotkeys import WindowsHotkeyMonitor
 from .input import InputError, load_input_content, resolve_input_path
 from .hybrid_input import HybridInputError, load_hybrid_plan
 from .hybrid_runner import HybridRunError, HybridRunner
-from .hybrid_word import HybridWordAdapter
+from .hybrid_word import HybridSyncTrace, HybridWordAdapter
 from .focus import WordFocusGuard
 from .planner import build_actions_from_content
 from .word import WordDocumentInserter, WordDryRun, WordPreflightError, validate_word_source
@@ -75,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pause-key", default=argparse.SUPPRESS, help="Hotkey for pause/resume (default: PAUSE; config file may override)")
     parser.add_argument("--stop-key", default=argparse.SUPPRESS, help="Hotkey for emergency stop (default: CTRL+PAUSE; config file may override)")
     parser.add_argument("--poll-interval", type=float, default=0.05, help="Hotkey polling interval in seconds")
+    parser.add_argument(
+        "--hybrid-sync-trace",
+        type=Path,
+        help="Write bounded live-Hybrid Word synchronization diagnostics to a new JSONL file",
+    )
     return parser
 
 
@@ -244,6 +249,10 @@ class ProgressTracker:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.hybrid_sync_trace is not None and args.target != "hybrid":
+        parser.error("--hybrid-sync-trace is valid only with --target hybrid")
+    if args.hybrid_sync_trace is not None and args.dry_run:
+        parser.error("--hybrid-sync-trace requires a live Hybrid run")
     try:
         settings, config_path = _effective_settings(args)
 
@@ -373,11 +382,14 @@ def _run_hybrid_target(args: argparse.Namespace, settings: AppSettings) -> int:
 
     print("[Hybrid mode] Experimental COM-assisted visible typing.")
     if settings.typo_rate > 0:
-        print("[Hybrid mode] Typos are corrected immediately within the current text run.")
+        print("[Hybrid mode] Typos stay within the current text run; some are corrected after a short delay.")
     print("[Hybrid mode] Checking destination...")
+    trace = HybridSyncTrace(args.hybrid_sync_trace) if args.hybrid_sync_trace is not None else None
+    outcome = "failed"
+    failure: str | None = None
     try:
         runner = HybridRunner(
-            adapter=HybridWordAdapter(),
+            adapter=HybridWordAdapter(sync_trace=trace),
             focus_guard=WordFocusGuard(),
             executor=WindowsExecutor(),
             typing_config=TypingConfig(
@@ -393,7 +405,13 @@ def _run_hybrid_target(args: argparse.Namespace, settings: AppSettings) -> int:
         )
         result = runner.run(plan)
     except (HybridRunError, OSError) as exc:
+        failure = str(exc)
         raise SystemExit(str(exc)) from exc
+    else:
+        outcome = "completed"
+    finally:
+        if trace is not None:
+            trace.flush(outcome=outcome, error=failure)
     print(f"[Hybrid mode] Complete: {result.completed_targets} typed segments. The document was not saved automatically.")
     return 0
 
