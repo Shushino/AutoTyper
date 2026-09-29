@@ -244,18 +244,18 @@ Those belong to future milestones.
 
 ## Roadmap
 
-Shipped through M14.11.2:
+Shipped through M16.1:
 
 - M1–M2: human behaviour, timing, typo, and correction foundations
 - M7–M9: DOCX normalization, lists, and direct keyboard formatting
 - M12–M13: native Word insertion and Word workflow documentation
 - M14–M14.3: experimental Hybrid structures, focus safety, and measurement conversion
 - M14.4–M14.7: table borders, list isolation/restarts, font typography, and character effects
-- M14.9–M14.10.2: Hybrid bounded-local typos, owned-caret pause/resume, safe controls, and hook ABI fixes
-- M14.11–M14.11.2: bounded-local multi-character corrections and persistent hotkey configuration
+- M14.9–M14.11.2: Hybrid bounded-local typos, owned-caret pause/resume, safe controls, and hook ABI fixes
+- M15–M15.1.5: bounded delayed Hybrid correction with an owned-run ledger, visible correction, and fail-closed caret restoration
+- M16–M16.1: direct `numPr` numbering detection and numbered lists applied with a verified explicit start value
 
 Future work:
 
-- M15: bounded delayed Hybrid correction with an owned-run ledger, visible
-  correction, and fail-closed caret restoration
+- Human timing/rhythm model upgrade, optional residual (uncorrected) typos, and cross-session resume
 - PPTX support remains future design work

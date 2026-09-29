@@ -39,8 +39,12 @@ possibility. Reopen both Word and AutoType normally before retrying.
 - paragraph alignment, basic indentation, and exact point line spacing;
 - direct run-level bold, italic, underline, font name, point size, explicit RGB
   colour, superscript, subscript, and strikethrough;
-- single-level native bullet and numbered lists, with logical list isolation and
-  numbered groups restarting at 1;
+- single-level native bullet and numbered lists, with logical list isolation:
+  direct Word numbering (`numPr`/`numId`) is recognised alongside classic
+  `List Bullet`/`List Number` styles; every numbered `numPr` paragraph is
+  applied with an explicit, verified start value (Word's nearest-list
+  continuation is never relied upon), so a `numId` group keeps its logical
+  numbering across interruptions; style-based groups restart at 1;
 - rectangular, unmerged tables with one paragraph per cell, supported source
   widths, and deterministic visible borders;
 - visible character-by-character typing with configured profile, speed, seed,
@@ -52,11 +56,15 @@ possibility. Reopen both Word and AutoType normally before retrying.
 ## What it does not support
 
 Hybrid rejects a source before modifying Word when it finds inline images,
-non-empty headers/footers, nested or merged tables, or multi-paragraph table
-cells. It does not promise custom styles/templates, theme or automatic font
+non-empty headers/footers, nested or merged tables, multi-paragraph table
+cells, nested numbering levels, or paragraph numbering it cannot resolve.
+It does not promise custom styles/templates, theme or automatic font
 colours, advanced typography, nested/custom lists, sections/page setup, shapes,
 text boxes, comments, tracked changes, macros, bookmarks, or arbitrary-DOCX/
-pixel-perfect fidelity.
+pixel-perfect fidelity. Every numbered list is applied with Word's default
+decimal markers: source numbering formats such as `lowerLetter` are
+approximated as decimal numbers, and custom `lvlText` markers are not
+replicated.
 
 Hybrid delayed corrections use Word COM only to select an already-verified
 wrong word, then use visible keyboard Backspace and retyping. They never send

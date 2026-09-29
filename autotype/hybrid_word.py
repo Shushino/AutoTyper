@@ -120,6 +120,8 @@ class HybridWordContext:
     autocorrect_replace_text_original: bool | None = None
     autocorrect_replace_spelling_original: bool | None = None
     autocorrect_correct_sentence_caps_original: bool | None = None
+    number_gallery_level: object | None = None
+    number_gallery_start_original: int | None = None
 
 
 @dataclass(slots=True)
@@ -237,6 +239,7 @@ class HybridWordAdapter:
     _WD_MAIN_TEXT_STORY = 1
     _WD_NO_PROTECTION = -1
     _WD_COLLAPSE_END = 0
+    _WD_NUMBER_GALLERY = 2
 
     def __init__(self, *, active_object: Callable[[str], object] | None = None,
                  sync_trace: HybridSyncTrace | None = None) -> None:
@@ -324,6 +327,15 @@ class HybridWordAdapter:
                 raise HybridWordError(
                     "Could not read Word's sentence-capitalization AutoCorrect option before Hybrid mutation."
                 ) from exc
+            try:
+                number_gallery_level = (
+                    application.ListGalleries(self._WD_NUMBER_GALLERY).ListTemplates(1).ListLevels(1)
+                )
+                original_gallery_start = int(number_gallery_level.StartAt)
+            except Exception as exc:
+                raise HybridWordError(
+                    "Could not read Word's number gallery start value before Hybrid mutation."
+                ) from exc
         except HybridWordError:
             raise
         except Exception as exc:
@@ -366,6 +378,8 @@ class HybridWordAdapter:
             original_replace_text,
             original_replace_spelling,
             original_sentence_caps,
+            number_gallery_level,
+            original_gallery_start,
         )
 
     def restore_session_options(self, context: HybridWordContext) -> None:
@@ -392,6 +406,13 @@ class HybridWordAdapter:
                     raise RuntimeError(f"Word did not restore {name}")
             except Exception as exc:
                 failures.append(f"{name}: {exc}")
+        if context.number_gallery_level is not None and context.number_gallery_start_original is not None:
+            try:
+                context.number_gallery_level.StartAt = context.number_gallery_start_original
+                if int(context.number_gallery_level.StartAt) != context.number_gallery_start_original:
+                    raise RuntimeError("Word did not restore the number gallery start value")
+            except Exception as exc:
+                failures.append(f"number gallery StartAt: {exc}")
         if failures:
             raise HybridWordError("Could not restore Word's Hybrid session options: " + "; ".join(failures))
 
@@ -407,7 +428,7 @@ class HybridWordAdapter:
     def prepare_paragraph(self, context: HybridWordContext, paragraph: HybridParagraph) -> None:
         selection = self._selection(context)
         self._apply_paragraph(selection, paragraph)
-        self._apply_list_context(selection, paragraph.list_spec)
+        self._apply_list_context(context, selection, paragraph.list_spec)
 
     def revalidate(self, context: HybridWordContext) -> None:
         """Confirm the same live destination remains available after a pause."""
@@ -809,7 +830,7 @@ class HybridWordAdapter:
         cell_range = selection.Range.Cells.Item(1).Range
         return int(cell_range.Start)
 
-    def _apply_list_context(self, selection: object, list_spec) -> None:
+    def _apply_list_context(self, context: HybridWordContext, selection: object, list_spec) -> None:
         list_format = selection.Range.ListFormat
         if list_spec is None:
             self._reset_list_format(list_format)
@@ -819,12 +840,44 @@ class HybridWordAdapter:
         self._reset_list_format(list_format)
         if list_spec.kind == "bullet":
             list_format.ApplyBulletDefault()
+        elif list_spec.start_number is not None:
+            self._apply_numbered_start(context, list_format, list_spec.start_number)
         else:
             self._start_numbered_list(list_format)
         self._active_list_group_id = list_spec.group_id
 
+    def _apply_numbered_start(self, context: HybridWordContext, list_format: object, start_number: int) -> None:
+        """Apply the default numbered template starting exactly at start_number.
+
+        Word's gallery prototype is set immediately before every application and
+        ApplyListTemplate snapshots it (verified by the M16.1 live probe), so the
+        result never depends on the nearest preceding list. The applied value is
+        read back and any mismatch fails closed.
+        """
+        try:
+            level = context.number_gallery_level
+            template = context.application.ListGalleries(self._WD_NUMBER_GALLERY).ListTemplates(1)
+            level.StartAt = int(start_number)
+            list_format.ApplyListTemplate(template, False)
+            observed = int(list_format.ListValue)
+        except Exception as exc:
+            detail = self._com_error_detail(exc)
+            raise HybridWordError(
+                f"Microsoft Word failed while applying a hybrid numbered list starting at {start_number}: {detail}"
+            ) from exc
+        self._trace(
+            "list-applied",
+            phase="list",
+            expected_start=start_number,
+            observed_value=observed,
+        )
+        if observed != start_number:
+            raise HybridWordError(
+                f"Hybrid numbered list applied with value {observed} instead of the expected {start_number}."
+            )
+
     def _start_numbered_list(self, list_format: object) -> None:
-        """Apply the default numbered template as a fresh Word list."""
+        """Apply the default numbered template as a fresh Word list at 1."""
         try:
             list_format.ApplyNumberDefault()
             list_format.ApplyListTemplate(list_format.ListTemplate, False)

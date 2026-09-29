@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
@@ -14,6 +14,7 @@ from docx.shared import Length
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
+from .input import _ListTemplate, _build_list_templates, _explicit_list_spec
 from .hybrid_model import (
     HybridCell, HybridDocumentPlan, HybridListSpec, HybridParagraph, HybridRun, HybridTable, HybridUnsupported,
 )
@@ -28,21 +29,81 @@ _BUILTIN_STYLES = {"Normal", *(f"Heading {number}" for number in range(1, 10))}
 
 @dataclass(slots=True)
 class _ListGroupTracker:
+    """Assigns logical list groups; explicit numId groups survive interruptions."""
+
+    templates_by_num_id: dict[int, _ListTemplate]
     next_group_id: int = 0
     active_kind: str | None = None
+    groups_by_num_id: dict[int, int] = field(default_factory=dict)
+    occurrences_by_num_id: dict[int, int] = field(default_factory=dict)
 
-    def spec_for(self, paragraph: Paragraph) -> HybridListSpec | None:
+    def spec_for(self, paragraph: Paragraph, unsupported: list[HybridUnsupported]) -> HybridListSpec | None:
+        num_id = _explicit_num_id(paragraph)
+        if num_id is None:
+            return self._style_group(paragraph)
+        if num_id == 0:
+            # OOXML uses numId 0 to remove numbering from a paragraph explicitly.
+            self.break_group()
+            return None
+        resolved = _explicit_list_spec(paragraph, self.templates_by_num_id)
+        if resolved is None:
+            unsupported.append(
+                HybridUnsupported("numbering", f"direct paragraph numbering (numId {num_id}) could not be resolved")
+            )
+            self.break_group()
+            return None
+        _key, _template, level, definition = resolved
+        if level > 0:
+            unsupported.append(
+                HybridUnsupported("nested list", "numbering deeper than the first list level is not supported")
+            )
+            self.break_group()
+            return None
+        group_id = self.groups_by_num_id.get(num_id)
+        if group_id is None:
+            group_id = self._fresh_group_id()
+            self.groups_by_num_id[num_id] = group_id
+        self.active_kind = None
+        if definition.num_fmt == "bullet":
+            return HybridListSpec("bullet", group_id)
+        count = self.occurrences_by_num_id.get(num_id, 0) + 1
+        self.occurrences_by_num_id[num_id] = count
+        return HybridListSpec("number", group_id, definition.start + count - 1)
+
+    def _style_group(self, paragraph: Paragraph) -> HybridListSpec | None:
         kind = _list_kind(paragraph)
         if kind is None:
             self.break_group()
             return None
         if kind != self.active_kind:
-            self.next_group_id += 1
             self.active_kind = kind
+            self.next_group_id += 1
         return HybridListSpec(kind, self.next_group_id)
+
+    def _fresh_group_id(self) -> int:
+        self.next_group_id += 1
+        return self.next_group_id
 
     def break_group(self) -> None:
         self.active_kind = None
+
+
+def _explicit_num_id(paragraph: Paragraph) -> int | None:
+    """Return the paragraph's direct numbering id, or None when it has no numPr.
+
+    A present-but-unreadable numId yields -1 so the caller can fail closed
+    instead of silently typing the paragraph as plain text.
+    """
+    p_pr = paragraph._p.pPr
+    if p_pr is None or p_pr.numPr is None:
+        return None
+    num_id_element = p_pr.numPr.numId
+    if num_id_element is None:
+        return -1
+    try:
+        return int(num_id_element.val)
+    except (TypeError, ValueError):
+        return -1
 
 
 def _measurement_to_points(value) -> float | None:
@@ -74,11 +135,12 @@ def load_hybrid_plan(path: Path) -> HybridDocumentPlan:
         unsupported.append(HybridUnsupported("headers/footers", "non-empty headers or footers are not supported"))
 
     blocks = []
-    list_groups = _ListGroupTracker()
+    templates_by_num_id, _templates_by_style_id = _build_list_templates(document)
+    list_groups = _ListGroupTracker(templates_by_num_id)
     for child in document.element.body.iterchildren():
         if child.tag == qn("w:p"):
             paragraph = Paragraph(child, document)
-            blocks.append(_paragraph(paragraph, list_groups.spec_for(paragraph)))
+            blocks.append(_paragraph(paragraph, list_groups.spec_for(paragraph, unsupported)))
         elif child.tag == qn("w:tbl"):
             list_groups.break_group()
             table, findings = _table(Table(child, document), list_groups)
@@ -176,7 +238,7 @@ def _table(table: Table, list_groups: _ListGroupTracker) -> tuple[HybridTable | 
             if cell.tables:
                 findings.append(HybridUnsupported("nested table", "nested tables are not supported"))
             list_groups.break_group()
-            paragraphs = tuple(_paragraph(item, list_groups.spec_for(item)) for item in cell.paragraphs)
+            paragraphs = tuple(_paragraph(item, list_groups.spec_for(item, findings)) for item in cell.paragraphs)
             list_groups.break_group()
             if len(paragraphs) > 1:
                 findings.append(HybridUnsupported("multi-paragraph cell", "only one paragraph per table cell is supported"))

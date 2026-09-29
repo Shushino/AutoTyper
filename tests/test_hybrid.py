@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 from docx import Document
 from docx.enum.dml import MSO_THEME_COLOR_INDEX
 from docx.enum.style import WD_STYLE_TYPE
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
 import autotype.cli as cli_module
@@ -17,7 +20,7 @@ from autotype.focus import FocusError, WordFocusGuard
 from autotype.hybrid_input import load_hybrid_plan
 from autotype.hybrid_model import HybridCell, HybridDocumentPlan, HybridListSpec, HybridParagraph, HybridRun, HybridTable, HybridUnsupported
 from autotype.hybrid_runner import HybridRunError, HybridRunner
-from autotype.hybrid_word import HybridRunLease, HybridWordAdapter, HybridWordError
+from autotype.hybrid_word import HybridRunLease, HybridWordAdapter, HybridWordError, HybridSyncTrace
 
 
 def _docx(tmp_path: Path) -> Path:
@@ -36,6 +39,37 @@ def _docx(tmp_path: Path) -> Path:
             cell.text = value
     doc.save(path)
     return path
+
+
+def _numbering_num_ids(document: Document, num_fmt: str) -> list[int]:
+    root = document.part.numbering_part.numbering_definitions._numbering
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    num_ids: list[int] = []
+    for num in root.findall("w:num", ns):
+        num_id = int(num.get(qn("w:numId")))
+        abstract_id = int(num.find("w:abstractNumId", ns).get(qn("w:val")))
+        abstract = root.find(f"w:abstractNum[@w:abstractNumId='{abstract_id}']", ns)
+        if abstract is None:
+            continue
+        level = abstract.find("w:lvl", ns)
+        if level is None:
+            continue
+        num_fmt_element = level.find("w:numFmt", ns)
+        if num_fmt_element is not None and num_fmt_element.get(qn("w:val")) == num_fmt:
+            num_ids.append(num_id)
+    return num_ids
+
+
+def _set_numbering(paragraph, num_id: int, level: int) -> None:
+    pPr = paragraph._p.get_or_add_pPr()
+    numPr = OxmlElement("w:numPr")
+    ilvl = OxmlElement("w:ilvl")
+    ilvl.set(qn("w:val"), str(level))
+    numId = OxmlElement("w:numId")
+    numId.set(qn("w:val"), str(num_id))
+    numPr.append(ilvl)
+    numPr.append(numId)
+    pPr.append(numPr)
 
 
 def test_hybrid_parser_extracts_supported_document_features(tmp_path: Path) -> None:
@@ -156,6 +190,91 @@ def test_hybrid_parser_isolates_list_groups_at_table_boundaries(tmp_path: Path) 
     assert before_spec.group_id != after_spec.group_id
 
 
+def test_hybrid_parser_detects_numpr_lists_with_generic_style(tmp_path: Path) -> None:
+    path = tmp_path / "numpr-lists.docx"
+    doc = Document()
+    decimal_num_id = _numbering_num_ids(doc, "decimal")[0]
+    bullet_num_id = _numbering_num_ids(doc, "bullet")[0]
+    numbered = doc.add_paragraph("Numbered via numPr", style="List Paragraph")
+    _set_numbering(numbered, decimal_num_id, 0)
+    bulleted = doc.add_paragraph("Bulleted via numPr", style="List Paragraph")
+    _set_numbering(bulleted, bullet_num_id, 0)
+    doc.add_paragraph("Plain paragraph")
+    doc.save(path)
+
+    plan = load_hybrid_plan(path)
+    specs = [block.list_spec for block in plan.blocks]
+    assert not plan.unsupported
+    assert specs[0] == HybridListSpec("number", 1, 1)
+    assert specs[1] == HybridListSpec("bullet", 2)
+    assert specs[2] is None
+
+
+def test_hybrid_parser_continues_numid_groups_across_interruptions(tmp_path: Path) -> None:
+    path = tmp_path / "numid-continuity.docx"
+    doc = Document()
+    title_num_id = _numbering_num_ids(doc, "decimal")[0]
+    first = doc.add_paragraph("Title one", style="List Paragraph")
+    _set_numbering(first, title_num_id, 0)
+    doc.add_paragraph("Intervening plain paragraph")
+    second = doc.add_paragraph("Title two", style="List Paragraph")
+    _set_numbering(second, title_num_id, 0)
+    other = doc.add_paragraph("Other list", style="List Paragraph")
+    _set_numbering(other, _numbering_num_ids(doc, "decimal")[1], 0)
+    doc.add_paragraph("Break")
+    style_list = doc.add_paragraph("Style number", style="List Number")
+    doc.save(path)
+
+    plan = load_hybrid_plan(path)
+    specs = [block.list_spec for block in plan.blocks]
+    assert not plan.unsupported
+    assert specs[0] is not None and specs[2] is not None
+    assert specs[0].kind == "number" and specs[2].kind == "number"
+    assert specs[0].group_id == specs[2].group_id
+    assert specs[0].start_number == 1
+    assert specs[2].start_number == 2
+    assert specs[3].group_id != specs[0].group_id
+    assert specs[3].start_number == 1
+    # Style-based numbering keeps the legacy restart-at-1 application.
+    assert specs[5] == HybridListSpec("number", specs[5].group_id)
+    assert specs[5].group_id != specs[3].group_id
+
+
+def test_hybrid_parser_treats_numid_zero_as_plain_text(tmp_path: Path) -> None:
+    path = tmp_path / "numid-zero.docx"
+    doc = Document()
+    paragraph = doc.add_paragraph("Explicitly unnumbered", style="List Paragraph")
+    _set_numbering(paragraph, 0, 0)
+    doc.save(path)
+
+    plan = load_hybrid_plan(path)
+    assert not plan.unsupported
+    assert plan.blocks[0].list_spec is None
+
+
+def test_hybrid_parser_fails_closed_on_unresolvable_numbering(tmp_path: Path) -> None:
+    path = tmp_path / "numpr-unresolvable.docx"
+    doc = Document()
+    paragraph = doc.add_paragraph("Unknown numId", style="List Paragraph")
+    _set_numbering(paragraph, 9999, 0)
+    doc.save(path)
+
+    plan = load_hybrid_plan(path)
+    assert any(item.kind == "numbering" for item in plan.unsupported)
+
+
+def test_hybrid_parser_fails_closed_on_nested_numbering(tmp_path: Path) -> None:
+    path = tmp_path / "numpr-nested.docx"
+    doc = Document()
+    decimal_num_id = _numbering_num_ids(doc, "decimal")[0]
+    paragraph = doc.add_paragraph("Nested item", style="List Paragraph")
+    _set_numbering(paragraph, decimal_num_id, 1)
+    doc.save(path)
+
+    plan = load_hybrid_plan(path)
+    assert any(item.kind == "nested list" for item in plan.unsupported)
+
+
 def test_hybrid_parser_reports_merged_and_nested_tables(tmp_path: Path) -> None:
     path = tmp_path / "unsupported.docx"
     doc = Document()
@@ -206,10 +325,58 @@ class _FakeSelection:
         self.typed_paragraphs += 1
 
 
+class _FakeListLevel:
+    def __init__(self) -> None:
+        self._start = 1
+        self.history: list[int] = []
+
+    @property
+    def StartAt(self) -> int:
+        return self._start
+
+    @StartAt.setter
+    def StartAt(self, value: int) -> None:
+        self._start = int(value)
+        self.history.append(self._start)
+
+
+class _FakeListLevels:
+    """One-based COM-style indexing over a single level."""
+
+    def __init__(self) -> None:
+        self._levels = {1: _FakeListLevel()}
+
+    def __call__(self, index: int) -> "_FakeListLevel":
+        return self._levels[index]
+
+
+class _FakeGalleryTemplate:
+    def __init__(self) -> None:
+        self.ListLevels = _FakeListLevels()
+
+
+class _FakeListGallery:
+    def __init__(self) -> None:
+        self._templates = {1: _FakeGalleryTemplate()}
+
+    def ListTemplates(self, index: int) -> "_FakeGalleryTemplate":
+        return self._templates[index]
+
+
+class _FakeListGalleries:
+    def __init__(self) -> None:
+        self._galleries = {2: _FakeListGallery()}  # wdNumberGallery only
+
+    def __call__(self, index: int) -> "_FakeListGallery":
+        return self._galleries[index]
+
+
 class _FakeListFormat:
     def __init__(self) -> None:
         self.operations: list[str] = []
         self.ListTemplate = "default-number-template"
+        self._last_gallery_start: int | None = None
+        self.forced_value: int | None = None
 
     def ApplyBulletDefault(self) -> None:
         self.operations.append("bullet")
@@ -219,9 +386,18 @@ class _FakeListFormat:
 
     def ApplyListTemplate(self, template, continue_previous) -> None:
         self.operations.append(("restart", template, continue_previous))
+        levels = getattr(template, "ListLevels", None)
+        if levels is not None:
+            self._last_gallery_start = int(levels(1).StartAt)
 
     def RemoveNumbers(self) -> None:
         self.operations.append("remove")
+
+    @property
+    def ListValue(self) -> int | None:
+        if self.forced_value is not None:
+            return self.forced_value
+        return self._last_gallery_start
 
 
 class _FakeFont:
@@ -264,6 +440,7 @@ class _FakeApp:
         self.Selection = _FakeSelection(self.ActiveDocument)
         self.Options = _FakeOptions()
         self.AutoCorrect = _FakeAutoCorrect()
+        self.ListGalleries = _FakeListGalleries()
 
 
 def test_hybrid_adapter_rejects_unsafe_word_context() -> None:
@@ -602,6 +779,89 @@ def test_hybrid_adapter_reports_numbered_list_restart_failure() -> None:
         )
 
 
+def test_hybrid_adapter_applies_explicit_start_on_first_and_resumed_groups() -> None:
+    app = _FakeApp()
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+    context = adapter.preflight()
+    level = app.ListGalleries(2).ListTemplates(1).ListLevels(1)
+
+    paragraphs = (
+        HybridParagraph((HybridRun("1"),), list_spec=HybridListSpec("number", 1, 1)),
+        # Consecutive same-group paragraph: Word continues the applied list itself.
+        HybridParagraph((HybridRun("2"),), list_spec=HybridListSpec("number", 1, 2)),
+        HybridParagraph((HybridRun("plain"),)),
+        # Resumed after interruption: the parser's logical value must be applied.
+        HybridParagraph((HybridRun("3"),), list_spec=HybridListSpec("number", 1, 3)),
+        HybridParagraph((HybridRun("other"),), list_spec=HybridListSpec("number", 2, 1)),
+    )
+    for paragraph in paragraphs:
+        adapter.prepare_paragraph(context, paragraph)
+
+    assert level.history == [1, 3, 1]
+    gallery_applies = [
+        op for op in app.Selection.ListFormat.operations
+        if op[0] == "restart" and not isinstance(op[1], str)
+    ]
+    assert len(gallery_applies) == 3
+    assert all(op[2] is False for op in gallery_applies)
+
+
+def test_hybrid_adapter_fails_closed_on_list_value_mismatch() -> None:
+    app = _FakeApp()
+    app.Selection.ListFormat.forced_value = 4
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+    context = adapter.preflight()
+
+    with pytest.raises(HybridWordError, match="value 4 instead of the expected 7"):
+        adapter.prepare_paragraph(
+            context,
+            HybridParagraph((HybridRun("t"),), list_spec=HybridListSpec("number", 1, 7)),
+        )
+
+
+def test_hybrid_adapter_restores_number_gallery_start_at_session_end() -> None:
+    app = _FakeApp()
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+    context = adapter.preflight()
+    level = app.ListGalleries(2).ListTemplates(1).ListLevels(1)
+
+    adapter.prepare_paragraph(
+        context,
+        HybridParagraph((HybridRun("t"),), list_spec=HybridListSpec("number", 1, 7)),
+    )
+    assert level.StartAt == 7
+
+    adapter.restore_session_options(context)
+    assert level.StartAt == 1
+
+
+def test_hybrid_preflight_fails_closed_when_number_gallery_cannot_be_read() -> None:
+    app = _FakeApp()
+    del app.ListGalleries
+    with pytest.raises(HybridWordError, match="number gallery start value"):
+        HybridWordAdapter(active_object=lambda _: app).preflight()
+
+
+def test_hybrid_list_applied_trace_records_numeric_values(tmp_path: Path) -> None:
+    app = _FakeApp()
+    trace = HybridSyncTrace(tmp_path / "list-trace.jsonl")
+    adapter = HybridWordAdapter(active_object=lambda _: app, sync_trace=trace)
+    context = adapter.preflight()
+
+    adapter.prepare_paragraph(
+        context,
+        HybridParagraph((HybridRun("t"),), list_spec=HybridListSpec("number", 1, 7)),
+    )
+    trace.flush(outcome="completed", error=None)
+
+    events = [json.loads(line) for line in (tmp_path / "list-trace.jsonl").read_text(encoding="utf-8").splitlines()]
+    applied = [event for event in events if event.get("event") == "list-applied"]
+    assert len(applied) == 1
+    assert applied[0]["phase"] == "list"
+    assert applied[0]["expected_start"] == 7
+    assert applied[0]["observed_value"] == 7
+
+
 class _TableInsertionRange:
     def __init__(self, start: int = 10, end: int = 10) -> None:
         self.Start = start
@@ -676,6 +936,7 @@ class _TableApp:
         self.Selection = _TableSelection(self.ActiveDocument)
         self.Options = _FakeOptions()
         self.AutoCorrect = _FakeAutoCorrect()
+        self.ListGalleries = _FakeListGalleries()
 
 
 def _simple_table() -> HybridTable:

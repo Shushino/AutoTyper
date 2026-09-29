@@ -31,6 +31,9 @@ class HybridRun:
 class HybridListSpec:
     kind: str  # "bullet" or "number"
     group_id: int
+    # Explicit start value for numbered numPr lists; None keeps the legacy
+    # restart-at-1 application used by style-name lists.
+    start_number: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

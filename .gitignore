@@ -42,3 +42,6 @@ autotype.egg-info/
 
 # Local scratch
 *.log
+
+# Hybrid live-gate sync traces (local diagnostics, never committed)
+*-sync.jsonl
