@@ -4,8 +4,10 @@ AutoType is a Windows-only Python project for controlled keyboard automation.
 
 ## Current Milestone
 
-M15 extends the experimental Hybrid target with bounded delayed correction
-while preserving the original keyboard target and native Word target.
+M16 extends the experimental Hybrid target with direct `numPr` list numbering
+and numbered lists applied with a verified explicit start value, on top of the
+M15 bounded delayed correction, while preserving the original keyboard target
+and native Word target.
 
 Action flow:
 

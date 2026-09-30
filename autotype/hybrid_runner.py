@@ -172,7 +172,12 @@ class HybridRunner:
         """Expand semantic events into controller-checkpointed Hybrid steps."""
         actions: list[object] = []
         correction_index = 0
-        prior_length_delta = 0
+        # Corrections execute in due order, which can differ from their source
+        # region order. A completed correction moves only planner offsets that
+        # lie after its region, while the return point is the stream end and
+        # moves with every completed delta.
+        executed_regions: list[tuple[int, int, int]] = []
+        total_length_delta = 0
         for event_index, event in enumerate(plan.events):
             if isinstance(event, TypeSegment):
                 actions.extend(self._timed_text(event.text, target, run_index, event_index))
@@ -184,18 +189,21 @@ class HybridRunner:
                 actions.extend(self._timed_text(event.correct_text, target, run_index, event_index + 10000))
             elif isinstance(event, DelayedCorrection):
                 correction_index += 1
+                shift = sum(delta for start, end, delta in executed_regions if end <= event.target_start)
                 correction = replace(
                     event,
-                    target_start=event.target_start + prior_length_delta,
-                    target_end=event.target_end + prior_length_delta,
-                    return_offset=event.return_offset + prior_length_delta,
+                    target_start=event.target_start + shift,
+                    target_end=event.target_end + shift,
+                    return_offset=event.return_offset + total_length_delta,
                 )
                 actions.append(HybridCorrectionStep("select", correction))
                 actions.append(HybridCorrectionStep("delete", correction))
                 actions.append(HybridCorrectionStep("prepare", correction))
                 actions.extend(self._timed_text(correction.correct_text, target, run_index, event_index + 20000 + correction_index))
                 actions.append(HybridCorrectionStep("restore", correction))
-                prior_length_delta += len(correction.correct_text) - len(correction.expected_wrong_text)
+                own_delta = len(correction.correct_text) - len(correction.expected_wrong_text)
+                executed_regions.append((event.target_start, event.target_end, own_delta))
+                total_length_delta += own_delta
             else:  # pragma: no cover - defensive guard
                 raise HybridRunError(f"Unknown Hybrid plan event: {type(event)!r}")
         return actions

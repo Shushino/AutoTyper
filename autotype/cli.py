@@ -246,6 +246,15 @@ class ProgressTracker:
         )
 
 
+def _warn_if_trace_path_exists(trace_path: Path) -> None:
+    """A reused trace path silently loses this run's diagnostics: flush() refuses to overwrite."""
+    if trace_path.expanduser().exists():
+        print(
+            "[Hybrid mode] Sync trace path already exists; this run's diagnostics will NOT be saved. Use a fresh path.",
+            flush=True,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -253,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--hybrid-sync-trace is valid only with --target hybrid")
     if args.hybrid_sync_trace is not None and args.dry_run:
         parser.error("--hybrid-sync-trace requires a live Hybrid run")
+    if args.hybrid_sync_trace is not None:
+        _warn_if_trace_path_exists(args.hybrid_sync_trace)
     try:
         settings, config_path = _effective_settings(args)
 
