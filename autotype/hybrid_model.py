@@ -28,6 +28,35 @@ class HybridRun:
 
 
 @dataclass(frozen=True, slots=True)
+class PicturePlacement:
+    horizontal: str
+    vertical: str
+    left: int
+    top: int
+    wrap: str
+    side: str
+    distances: tuple[int, ...]
+    overlap: bool
+    locked: bool
+
+
+@dataclass(frozen=True, slots=True)
+class HybridInlineImage:
+    """One embedded picture, inline unless it has a floating placement.
+
+    The bytes are retained in the plan so a converted legacy ``.doc`` can be
+    safely disposed of before a live run finishes.  ``width_emu`` and
+    ``height_emu`` are the OOXML ``wp:extent`` values.
+    """
+
+    media_name: str
+    image_data: bytes
+    width_emu: int
+    height_emu: int
+    placement: PicturePlacement | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class HybridListSpec:
     kind: str  # "bullet" or "number"
     group_id: int
@@ -37,14 +66,36 @@ class HybridListSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class HybridPageBreak:
+    """Manual page boundary inside a paragraph."""
+
+
+@dataclass(frozen=True, slots=True)
+class HybridTOC:
+    first_level: int = 1
+    last_level: int = 3
+    hyperlinks: bool = True
+    hide_web_page_numbers: bool = False
+    use_outline_levels: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class HybridParagraph:
-    runs: tuple[HybridRun, ...]
+    runs: tuple[HybridRun | HybridInlineImage | HybridPageBreak, ...]
     style_name: str | None = None
     alignment: int | None = None
     left_indent: float | None = None
     first_line_indent: float | None = None
     line_spacing: float | None = None
+    line_spacing_multiple: float | None = None
     list_spec: HybridListSpec | None = None
+    page_break_before: bool | None = None
+    space_before: float | None = None
+    space_after: float | None = None
+    right_indent: float | None = None
+    keep_next: bool | None = None
+    keep_together: bool | None = None
+    mark: HybridRun | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +115,17 @@ class HybridUnsupported:
     detail: str
 
 
-HybridBlock: TypeAlias = HybridParagraph | HybridTable
+HybridBlock: TypeAlias = HybridParagraph | HybridTable | HybridTOC
+
+
+@dataclass(frozen=True, slots=True)
+class PageLayout:
+    width: float
+    height: float
+    top: float
+    bottom: float
+    left: float
+    right: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +133,17 @@ class HybridDocumentPlan:
     source_path: Path
     blocks: tuple[HybridBlock, ...]
     unsupported: tuple[HybridUnsupported, ...] = ()
+    warnings: tuple[HybridUnsupported, ...] = ()
+    layout: PageLayout | None = None
+
+    @property
+    def page_break_count(self) -> int:
+        return sum(bool(p.page_break_before) + sum(isinstance(r, HybridPageBreak) for r in p.runs)
+                   for p in _iter_paragraphs(self.blocks))
+
+    @property
+    def toc_count(self) -> int:
+        return sum(isinstance(block, HybridTOC) for block in self.blocks)
 
     @property
     def paragraph_count(self) -> int:
@@ -88,9 +160,21 @@ class HybridDocumentPlan:
     @property
     def run_count(self) -> int:
         return sum(
-            len(paragraph.runs)
+            sum(isinstance(item, HybridRun) for item in paragraph.runs)
             for paragraph in _iter_paragraphs(self.blocks)
         )
+
+    @property
+    def image_count(self) -> int:
+        return sum(
+            sum(isinstance(item, HybridInlineImage) and item.placement is None for item in paragraph.runs)
+            for paragraph in _iter_paragraphs(self.blocks)
+        )
+
+    @property
+    def floating_count(self) -> int:
+        return sum(isinstance(item, HybridInlineImage) and item.placement is not None
+                   for p in _iter_paragraphs(self.blocks) for item in p.runs)
 
     @property
     def list_count(self) -> int:
@@ -106,7 +190,7 @@ def _iter_paragraphs(blocks: tuple[HybridBlock, ...]):
     for block in blocks:
         if isinstance(block, HybridParagraph):
             yield block
-        else:
+        elif isinstance(block, HybridTable):
             for row in block.rows:
                 for cell in row:
                     yield from cell.paragraphs

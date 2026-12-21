@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import math
+import posixpath
+import re
+import zipfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -13,10 +17,12 @@ from docx.oxml.ns import qn
 from docx.shared import Length
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 
 from .input import _ListTemplate, _build_list_templates, _explicit_list_spec
 from .hybrid_model import (
-    HybridCell, HybridDocumentPlan, HybridListSpec, HybridParagraph, HybridRun, HybridTable, HybridUnsupported,
+    HybridCell, HybridDocumentPlan, HybridInlineImage, HybridListSpec, HybridParagraph, HybridRun, HybridTable,
+    HybridUnsupported, HybridTOC, HybridPageBreak, PageLayout, PicturePlacement,
 )
 
 
@@ -25,6 +31,54 @@ class HybridInputError(ValueError):
 
 
 _BUILTIN_STYLES = {"Normal", *(f"Heading {number}" for number in range(1, 10))}
+_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_IMAGE_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+_MAX_IMAGE_BYTES = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class _ImagePart:
+    name: str
+    data: bytes
+
+
+class _ImageCatalog:
+    """Resolve document.xml image relationships without extracting the ZIP."""
+
+    def __init__(self, source: Path) -> None:
+        self.parts: dict[str, _ImagePart] = {}
+        try:
+            with zipfile.ZipFile(source) as archive:
+                rels_name = "word/_rels/document.xml.rels"
+                root = ET.fromstring(archive.read(rels_name))
+                for relationship in root.findall(f"{{{_REL_NS}}}Relationship"):
+                    rid = relationship.get("Id")
+                    if not rid or relationship.get("Type") != _IMAGE_REL:
+                        continue
+                    target = relationship.get("Target")
+                    if not target or relationship.get("TargetMode") == "External":
+                        continue
+                    member = (
+                        posixpath.normpath(target.lstrip("/"))
+                        if target.startswith("/")
+                        else posixpath.normpath(posixpath.join("word", target))
+                    )
+                    if not member.startswith("word/") or ".." in member.split("/"):
+                        continue
+                    if member not in archive.namelist():
+                        continue
+                    info = archive.getinfo(member)
+                    if info.file_size > _MAX_IMAGE_BYTES:
+                        continue
+                    self.parts[rid] = _ImagePart(member, archive.read(member))
+        except (OSError, KeyError, ValueError, ET.ParseError, zipfile.BadZipFile) as exc:
+            raise HybridInputError("Could not inspect the DOCX image relationships.") from exc
+
+    def resolve(self, rid: str) -> _ImagePart | None:
+        return self.parts.get(rid)
 
 
 @dataclass(slots=True)
@@ -117,6 +171,30 @@ def _measurement_to_points(value) -> float | None:
     return None
 
 
+def _toc_instruction(element) -> str | None:
+    # Ignore cached page numbers and nested PAGEREF fields.
+    pieces = []
+    for node in element.iter():
+        if node.tag == qn("w:instrText"):
+            pieces.append(node.text or "")
+        elif node.tag == qn("w:fldSimple"):
+            pieces.append(node.get(qn("w:instr"), ""))
+        elif node.tag == qn("w:fldChar") and node.get(qn("w:fldCharType")) == "separate":
+            break
+    code = "".join(pieces).strip()
+    return code if re.match(r"^TOC\b", code, re.I) else None
+
+
+def _field_depth(element, depth=0):
+    for marker in element.iter(qn("w:fldChar")):
+        kind = marker.get(qn("w:fldCharType"))
+        if kind == "begin":
+            depth += 1
+        elif kind == "end":
+            depth -= 1
+    return depth
+
+
 def load_hybrid_plan(path: Path) -> HybridDocumentPlan:
     source = path.expanduser()
     if not source.is_file():
@@ -129,65 +207,267 @@ def load_hybrid_plan(path: Path) -> HybridDocumentPlan:
         raise HybridInputError(f"Could not read hybrid DOCX input: {source}") from exc
 
     unsupported: list[HybridUnsupported] = []
-    if len(document.inline_shapes):
-        unsupported.append(HybridUnsupported("images", "inline images are not supported"))
+    warnings: list[HybridUnsupported] = []
+    image_catalog = _ImageCatalog(source)
     if any(paragraph.text for section in document.sections for paragraph in section.header.paragraphs + section.footer.paragraphs):
         unsupported.append(HybridUnsupported("headers/footers", "non-empty headers or footers are not supported"))
 
     blocks = []
     templates_by_num_id, _templates_by_style_id = _build_list_templates(document)
     list_groups = _ListGroupTracker(templates_by_num_id)
+    toc_depth = 0
     for child in document.element.body.iterchildren():
+        if toc_depth:
+            if child.tag != qn("w:p"):
+                raise HybridInputError("Unclosed or structurally complex table of contents.")
+            toc_depth = _field_depth(child, toc_depth)
+            continue
+        wrapped = child.tag == qn("w:sdt")
+        if wrapped:
+            content = child.find(qn("w:sdtContent"))
+            if content is None:
+                continue
+            children = list(content.iterchildren(qn("w:p")))
+            for index, entry in enumerate(children):
+                if _toc_instruction(entry):
+                    for heading in children[:index]:
+                        blocks.append(_paragraph(Paragraph(heading, document), None, image_catalog, warnings))
+                    child = entry
+                    break
+            else:
+                _warn(warnings, "content control", "unsupported body content control skipped")
+                continue
         if child.tag == qn("w:p"):
+            code = _toc_instruction(child)
+            if code:
+                list_groups.break_group()
+                if not wrapped:
+                    toc_depth = _field_depth(child)
+                levels = re.search(r'\\o\s+"?([1-9])-([1-9])', code, re.I)
+                first, last = map(int, levels.groups()) if levels else (1, 3)
+                if first > last or re.search(r"\\[acfbt]\b", code, re.I):
+                    unsupported.append(HybridUnsupported("TOC", "only heading-based contents are supported"))
+                else:
+                    switches = set(re.findall(r"\\([hzu])\b", code.lower()))
+                    blocks.append(HybridTOC(first, last, "h" in switches, "z" in switches, "u" in switches))
+                continue
             paragraph = Paragraph(child, document)
-            blocks.append(_paragraph(paragraph, list_groups.spec_for(paragraph, unsupported)))
+            blocks.append(_paragraph(paragraph, list_groups.spec_for(paragraph, unsupported), image_catalog, warnings))
         elif child.tag == qn("w:tbl"):
             list_groups.break_group()
-            table, findings = _table(Table(child, document), list_groups)
+            table, findings = _table(Table(child, document), list_groups, image_catalog, warnings)
             unsupported.extend(findings)
             if table is not None:
                 blocks.append(table)
             list_groups.break_group()
-    return HybridDocumentPlan(source.resolve(), tuple(blocks), tuple(unsupported))
+    if toc_depth:
+        raise HybridInputError("Unclosed table of contents field.")
+    layout = None
+    if len(document.sections) == 1:
+        section = document.sections[0]
+        values = (section.page_width, section.page_height, section.top_margin,
+                  section.bottom_margin, section.left_margin, section.right_margin)
+        if all(v is not None for v in values):
+            layout = PageLayout(*(v.pt for v in values))
+    return HybridDocumentPlan(source.resolve(), tuple(blocks), tuple(unsupported), tuple(warnings), layout)
 
 
-def _paragraph(paragraph: Paragraph, list_spec: HybridListSpec | None = None) -> HybridParagraph:
+def _styles(style):
+    seen = set()
+    while style is not None and style.style_id not in seen:
+        seen.add(style.style_id)
+        yield style
+        style = style.base_style
+
+
+def _first(sources, name):
+    for source in sources:
+        value = getattr(source, name)
+        if value is not None:
+            return value
+    return None
+
+
+def _typography(paragraph, run=None):
+    sources = list(_styles(paragraph.style))
+    if run is not None:
+        sources = [run, *_styles(run.style), *sources]
+    fonts = [source.font for source in sources]
+    color = next((_font_color_to_rgb(s) for s in sources if s.font.color.type is not None), None)
+    return dict(
+        bold=bool(_first(fonts, "bold")), italic=bool(_first(fonts, "italic")),
+        underline=bool(_first(fonts, "underline")),
+        font_name=_first(fonts, "name"), font_size=_font_size_to_points(_first(fonts, "size")),
+        font_color=color, superscript=bool(_first(fonts, "superscript")),
+        subscript=bool(_first(fonts, "subscript")), strikethrough=bool(_first(fonts, "strike")),
+    )
+
+
+def _paragraph_mark(paragraph):
+    # Empty lines take their height from the paragraph mark's own run properties.
+    values = _typography(paragraph)
+    props = paragraph._p.find(f"{qn('w:pPr')}/{qn('w:rPr')}")
+    if props is not None:
+        font = props.find(qn("w:rFonts"))
+        size = props.find(qn("w:sz"))
+        if font is not None and font.get(qn("w:ascii")):
+            values["font_name"] = font.get(qn("w:ascii"))
+        if size is not None and size.get(qn("w:val"), "").isdigit():
+            values["font_size"] = int(size.get(qn("w:val"))) / 2
+    return HybridRun("", **values)
+
+
+def _placement(anchor):
+    if anchor.get("simplePos") in ("1", "true"):
+        raise ValueError("simple positioning")
+    axes = []
+    for axis, supported in (("H", ("page", "margin", "column", "character")),
+                            ("V", ("page", "margin", "paragraph", "line"))):
+        pos = anchor.find(qn("wp:position" + axis))
+        if pos is None or pos.get("relativeFrom") not in supported:
+            raise ValueError("unsupported position reference")
+        offset = pos.findtext(qn("wp:posOffset"))
+        if offset is None or abs(int(offset)) > 2147483647:
+            raise ValueError("missing or invalid position offset")
+        axes.append((pos.get("relativeFrom"), int(offset)))
+    wrap = next((name for name in ("None", "Square", "TopAndBottom")
+                 if anchor.find(qn("wp:wrap" + name)) is not None), None)
+    if not wrap:
+        raise ValueError("unsupported wrapping")
+    side = anchor.find(qn("wp:wrap" + wrap)).get("wrapText", "bothSides")
+    if side not in ("bothSides", "left", "right", "largest"):
+        raise ValueError("unsupported wrap side")
+    if wrap == "None":
+        wrap = "Behind" if anchor.get("behindDoc") in ("1", "true") else "Front"
+    distances = tuple(int(anchor.get("dist" + key, "0")) for key in "TBLR")
+    if any(distance < 0 or distance > 2147483647 for distance in distances):
+        raise ValueError("invalid wrap distance")
+    return PicturePlacement(
+        axes[0][0], axes[1][0], axes[0][1], axes[1][1], wrap, side,
+        distances,
+        anchor.get("allowOverlap", "1") in ("1", "true"), anchor.get("locked") in ("1", "true"),
+    )
+
+
+def _paragraph(
+    paragraph: Paragraph,
+    list_spec: HybridListSpec | None = None,
+    image_catalog: _ImageCatalog | None = None,
+    warnings: list[HybridUnsupported] | None = None,
+) -> HybridParagraph:
     style_name = getattr(paragraph.style, "name", None)
     if style_name not in _BUILTIN_STYLES:
         style_name = None
-    fmt = paragraph.paragraph_format
-    runs = tuple(
-        HybridRun(
-            run.text or "",
-            bool(run.bold),
-            bool(run.italic),
-            bool(run.underline),
-            _font_name(run),
-            _font_size_to_points(run.font.size),
-            _font_color_to_rgb(run),
-            run.font.superscript is True,
-            run.font.subscript is True and run.font.superscript is not True,
-            run.font.strike is True,
-        )
-        for run in paragraph.runs
-        if run.text
-    )
+    formats = [paragraph.paragraph_format, *(s.paragraph_format for s in _styles(paragraph.style))]
+    def setting(name):
+        return _first(formats, name)
+    runs: list[HybridRun | HybridInlineImage | HybridPageBreak] = []
+    for child in paragraph._p.iterchildren():
+        if child.tag != qn("w:r"):
+            if child.tag == qn("w:hyperlink"):
+                for run_element in child.iterchildren(qn("w:r")):
+                    _append_run_items(paragraph, run_element, runs, image_catalog, warnings)
+            continue
+        _append_run_items(paragraph, child, runs, image_catalog, warnings)
+    if not runs and list_spec is not None:
+        # An empty numbered/bulleted paragraph must not become a visible empty
+        # bullet in the destination document.
+        list_spec = None
+    spacing = setting("line_spacing")
     return HybridParagraph(
-        runs=runs,
+        runs=tuple(runs),
         style_name=style_name,
-        alignment=int(paragraph.alignment) if paragraph.alignment is not None else None,
-        left_indent=_measurement_to_points(fmt.left_indent),
-        first_line_indent=_measurement_to_points(fmt.first_line_indent),
-        line_spacing=_measurement_to_points(fmt.line_spacing) if isinstance(fmt.line_spacing, Length) else None,
+        alignment=setting("alignment"),
+        left_indent=_measurement_to_points(setting("left_indent")),
+        first_line_indent=_measurement_to_points(setting("first_line_indent")),
+        right_indent=_measurement_to_points(setting("right_indent")),
+        line_spacing=spacing.pt if isinstance(spacing, Length) else None,
+        line_spacing_multiple=spacing if isinstance(spacing, float) and spacing > 0 else None,
+        page_break_before=setting("page_break_before"),
+        space_before=_measurement_to_points(setting("space_before")),
+        space_after=_measurement_to_points(setting("space_after")),
+        keep_next=setting("keep_with_next"), keep_together=setting("keep_together"),
+        mark=_paragraph_mark(paragraph) if not runs else None,
         list_spec=list_spec,
     )
 
 
-def _font_name(run) -> str | None:
-    name = run.font.name
-    if not isinstance(name, str) or not name.strip():
-        return None
-    return name.strip()
+def _append_run_items(
+    paragraph: Paragraph,
+    run_element,
+    output: list[HybridRun | HybridInlineImage | HybridPageBreak],
+    image_catalog: _ImageCatalog | None,
+    warnings: list[HybridUnsupported] | None,
+) -> None:
+    run = Run(run_element, paragraph)
+    base = _typography(paragraph, run)
+    text_buffer: list[str] = []
+
+    def flush_text() -> None:
+        if text_buffer:
+            output.append(HybridRun("".join(text_buffer), **base))
+            text_buffer.clear()
+
+    for child in run_element.iterchildren():
+        if child.tag == qn("w:drawing"):
+            flush_text()
+            inline = child.find(f"{{{_WP_NS}}}inline")
+            anchor = child.find(f"{{{_WP_NS}}}anchor")
+            placement = None
+            if inline is None and anchor is not None:
+                if next(paragraph._p.iterancestors(qn("w:tc")), None) is not None or anchor.find(
+                    ".//{http://schemas.openxmlformats.org/drawingml/2006/picture}pic"
+                ) is None:
+                    _warn(warnings, "floating image", "only body pictures outside table cells are supported")
+                    continue
+                try:
+                    placement = _placement(anchor)
+                except ValueError as exc:
+                    _warn(warnings, "floating image", f"skipped: {exc}")
+                    continue
+                inline = anchor
+            if inline is None:
+                _warn(warnings, "drawing", "unsupported drawing is skipped")
+                continue
+            if image_catalog is None:
+                _warn(warnings, "image", "image catalog is unavailable; image is skipped")
+                continue
+            blip = inline.find(f".//{{{_A_NS}}}blip")
+            rid = blip.get(f"{{{_R_NS}}}embed") if blip is not None else None
+            if not rid:
+                _warn(warnings, "linked image", "external or missing image relationship is skipped")
+                continue
+            part = image_catalog.resolve(rid)
+            extent = inline.find(f"{{{_WP_NS}}}extent")
+            try:
+                width = int(extent.get("cx")) if extent is not None else 0
+                height = int(extent.get("cy")) if extent is not None else 0
+            except (TypeError, ValueError):
+                width = height = 0
+            if part is None or width <= 0 or height <= 0:
+                _warn(warnings, "image", "missing image data or invalid dimensions; image is skipped")
+                continue
+            output.append(HybridInlineImage(part.name, part.data, width, height, placement))
+        elif child.tag == qn("w:pict"):
+            flush_text()
+            _warn(warnings, "drawing", "legacy VML drawing is skipped")
+        elif child.tag == qn("w:t"):
+            text_buffer.append(child.text or "")
+        elif child.tag == qn("w:tab"):
+            text_buffer.append("\t")
+        elif child.tag == qn("w:br") and child.get(qn("w:type")) == "page":
+            flush_text()
+            output.append(HybridPageBreak())
+        elif child.tag in {qn("w:br"), qn("w:cr")}:
+            text_buffer.append("\n")
+        elif child.tag in {qn("w:noBreakHyphen"), qn("w:softHyphen")}:
+            text_buffer.append("\u2011" if child.tag == qn("w:noBreakHyphen") else "\u00ad")
+    flush_text()
+
+
+def _warn(warnings: list[HybridUnsupported] | None, kind: str, detail: str) -> None:
+    if warnings is not None:
+        warnings.append(HybridUnsupported(kind, detail))
 
 
 def _font_size_to_points(value) -> float | None:
@@ -218,7 +498,12 @@ def _list_kind(paragraph: Paragraph) -> str | None:
     return None
 
 
-def _table(table: Table, list_groups: _ListGroupTracker) -> tuple[HybridTable | None, list[HybridUnsupported]]:
+def _table(
+    table: Table,
+    list_groups: _ListGroupTracker,
+    image_catalog: _ImageCatalog,
+    warnings: list[HybridUnsupported],
+) -> tuple[HybridTable | None, list[HybridUnsupported]]:
     findings: list[HybridUnsupported] = []
     rows: list[tuple[HybridCell, ...]] = []
     width = None
@@ -238,10 +523,15 @@ def _table(table: Table, list_groups: _ListGroupTracker) -> tuple[HybridTable | 
             if cell.tables:
                 findings.append(HybridUnsupported("nested table", "nested tables are not supported"))
             list_groups.break_group()
-            paragraphs = tuple(_paragraph(item, list_groups.spec_for(item, findings)) for item in cell.paragraphs)
+            paragraphs = tuple(
+                _paragraph(item, list_groups.spec_for(item, findings), image_catalog, warnings)
+                for item in cell.paragraphs
+            )
             list_groups.break_group()
             if len(paragraphs) > 1:
                 findings.append(HybridUnsupported("multi-paragraph cell", "only one paragraph per table cell is supported"))
+            if any(isinstance(item, HybridPageBreak) for p in paragraphs for item in p.runs):
+                findings.append(HybridUnsupported("page break", "manual page breaks inside cells are unsupported"))
             current.append(HybridCell(paragraphs))
         rows.append(tuple(current))
     if findings:

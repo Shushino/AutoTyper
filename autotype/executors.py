@@ -153,9 +153,14 @@ class WindowsExecutor:
         self._send_vk(vk)
 
     def _send_unicode_character(self, character: str) -> None:
-        code_point = ord(character)
-        self._send_input(INPUT_KEYBOARD, 0, code_point, KEYEVENTF_UNICODE)
-        self._send_input(INPUT_KEYBOARD, 0, code_point, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+        # KEYBDINPUT.wScan holds one UTF-16 code unit.
+        point = ord(character)
+        units = (point,) if point <= 0xFFFF else (
+            0xD800 + ((point - 0x10000) >> 10), 0xDC00 + (point & 0x3FF)
+        )
+        for unit in units:
+            self._send_input(INPUT_KEYBOARD, 0, unit, KEYEVENTF_UNICODE)
+            self._send_input(INPUT_KEYBOARD, 0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
 
     def _send_vk(self, vk: int) -> None:
         self._send_input(INPUT_KEYBOARD, vk, 0, 0)

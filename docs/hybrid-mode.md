@@ -16,15 +16,19 @@ desktop Microsoft Word instance.
 2. Open an editable, unprotected destination document and place a collapsed
    caret in its main document body, outside a table.
 3. Open AutoType from a normal, non-Administrator terminal under the same user.
-4. Keep Word as the foreground application throughout visible typing. Hybrid
-   does not activate arbitrary windows when focus is lost.
-5. Review the source without contacting Word:
+4. During the countdown, switch back to the same Word document with Alt+Tab.
+   Leave the caret where you placed it. Hybrid checks the destination again
+   before making changes, even when the first item is an image or table.
+   With `--countdown 0`, Word must already be in the foreground.
+5. Keep Word in the foreground throughout visible typing. Hybrid does not
+   activate arbitrary windows when focus is lost.
+6. Review the DOCX source without contacting Word:
 
    ```text
    autotype --file source.docx --target hybrid --dry-run
    ```
 
-6. Run the experimental workflow:
+7. Run the experimental workflow:
 
    ```text
    autotype --file source.docx --target hybrid
@@ -36,7 +40,17 @@ possibility. Reopen both Word and AutoType normally before retrying.
 ## What it supports
 
 - normal paragraphs and built-in Heading styles where available;
-- paragraph alignment, basic indentation, and exact point line spacing;
+- paragraph alignment, basic indentation, point and multiple line spacing;
+- manual page and line breaks, page-break-before, paragraph spacing and keep settings;
+- supported character and paragraph properties inherited through base styles.
+  Direct settings, including false and zero, take precedence. The result uses
+  effective formatting without installing custom styles in the destination;
+- page dimensions and margins from a single section when the destination is
+  new, empty and unsaved. Existing documents retain their own page setup;
+- native heading-based tables of contents, generated after typing from the
+  destination's headings. Use a blank document to avoid including unrelated
+  existing headings. Word recalculates pages and links for the destination.
+  Cached entries and custom TOC layouts are not copied;
 - direct run-level bold, italic, underline, font name, point size, explicit RGB
   colour, superscript, subscript, and strikethrough;
 - single-level native bullet and numbered lists, with logical list isolation:
@@ -47,6 +61,12 @@ possibility. Reopen both Word and AutoType normally before retrying.
   numbering across interruptions; style-based groups restart at 1;
 - rectangular, unmerged tables with one paragraph per cell, supported source
   widths, and deterministic visible borders;
+- internal inline pictures in paragraphs and supported table cells, in source
+  order and with their OOXML display dimensions;
+- floating body pictures with numeric horizontal and vertical offsets. Horizontal
+  references include page, margin, column and character. Vertical references
+  include page, margin, paragraph and line. Supported wrapping includes square,
+  top and bottom, behind text, and in front of text;
 - visible character-by-character typing with configured profile, speed, seed,
   pauses, `PAUSE`/`CTRL+PAUSE` controls, and persistent custom hotkeys;
 - bounded-local typo correction, including delayed realization within one
@@ -55,11 +75,15 @@ possibility. Reopen both Word and AutoType normally before retrying.
 
 ## What it does not support
 
-Hybrid rejects a source before modifying Word when it finds inline images,
-non-empty headers/footers, nested or merged tables, multi-paragraph table
+Hybrid rejects a source before modifying Word when it finds non-empty
+headers/footers, nested or merged tables, multi-paragraph table
 cells, nested numbering levels, or paragraph numbering it cannot resolve.
+Aligned or tightly wrapped floating images, anchored pictures inside tables,
+externally linked, malformed, and otherwise unsupported pictures
+are skipped with a warning while neighboring text continues.
 It does not promise custom styles/templates, theme or automatic font
-colours, advanced typography, nested/custom lists, sections/page setup, shapes,
+colours, advanced typography, nested/custom lists, multiple sections, image
+effects, arbitrary shapes,
 text boxes, comments, tracked changes, macros, bookmarks, or arbitrary-DOCX/
 pixel-perfect fidelity. Every numbered list is applied with Word's default
 decimal markers: source numbering formats such as `lowerLetter` are
@@ -72,8 +96,12 @@ keyboard navigation or selection shortcuts, and cannot cross a run, paragraph,
 or table-cell boundary. If the expected text, owned caret, range, cell, or
 document state cannot be verified, Hybrid stops safely. See
 [Delayed correction architecture](delayed-correction-architecture.md).
-Hybrid reconciles logical run offsets with validated Word story boundaries after
-each visible mutation. The only additional text projection allowed is source
+With typos enabled or a sync trace active, Hybrid checks Word after each
+visible mutation. For typo-free runs on Word windows with a usable handle,
+Hybrid checks the foreground window before every character and verifies the
+owned text and caret at most every 16 characters, at run boundaries and on
+resume. A change within the same window may take up to 16 characters to detect.
+Use a sync trace for per-character checking. The only additional text projection allowed is source
 `--` becoming one Word typographic dash (`U+2013` or `U+2014`); other text or
 ownership drift remains fail-closed.
 
@@ -97,6 +125,12 @@ and the boundary after the second logical `-` map to physical Word positions.
 The boundary between the two logical characters is explicitly unaddressable;
 selection, deletion, backspace, and caret restoration through it stop safely.
 
+Hybrid accepts legacy `.doc` input by opening it read-only in an already-running
+Word instance, converting it to a private temporary `.docx`, and deleting the
+temporary copy after parsing/execution. The original `.doc` is never modified.
+Hybrid dry-runs of `.doc` therefore require Word; ordinary `.docx` dry-runs do
+not contact Word.
+
 The default controls are `PAUSE` for pause/resume and `CTRL+PAUSE` for
 emergency stop. Values can be persisted as `hotkeys.pause` and `hotkeys.stop`
 in configuration schema version 2 or overridden per invocation with
@@ -114,7 +148,9 @@ automate Undo, use mouse coordinates, click the ribbon, or use image/UI
 automation for targeting.
 
 For the duration of a live Hybrid session only, AutoTyper temporarily disables
-Word's `AutoFormatAsYouTypeApplyNumberedLists` option and the text-replacement
+Word's `AutoFormatAsYouTypeApplyNumberedLists` and
+`AutoFormatAsYouTypeReplaceQuotes` and
+`AutoFormatAsYouTypeApplyInternetFormatting` options and the text-replacement
 switches `Application.AutoCorrect.ReplaceText` and
 `Application.AutoCorrect.ReplaceTextFromSpellingChecker`. It also temporarily
 disables `Application.AutoCorrect.CorrectSentenceCaps` so Word does not rewrite

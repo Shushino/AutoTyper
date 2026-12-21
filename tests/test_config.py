@@ -18,6 +18,13 @@ from autotype.config import (
 )
 
 
+@pytest.mark.parametrize("field", ["speed", "countdown", "typo_rate"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_settings_reject_nonfinite_values(field, value):
+    with pytest.raises(ConfigError):
+        AppSettings(**{field: value})
+
+
 def test_hotkey_defaults_are_word_safe() -> None:
     config = HotkeyConfig()
 

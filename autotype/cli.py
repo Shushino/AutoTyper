@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -26,6 +27,7 @@ from .executors import WindowsExecutor
 from .hotkeys import WindowsHotkeyMonitor
 from .input import InputError, load_input_content, resolve_input_path
 from .hybrid_input import HybridInputError, load_hybrid_plan
+from .hybrid_source import prepare_hybrid_source
 from .hybrid_runner import HybridRunError, HybridRunner
 from .hybrid_word import HybridSyncTrace, HybridWordAdapter
 from .focus import WordFocusGuard
@@ -57,8 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=CLI_EPILOG,
     )
-    parser.add_argument("text", nargs="?", help="Text to type or an existing .txt/.docx file path")
-    parser.add_argument("--file", type=Path, help="Read text from a .txt or .docx file with DOCX normalization")
+    parser.add_argument("text", nargs="?", help="Text to type or an existing .txt/.docx/.doc file path")
+    parser.add_argument("--file", type=Path, help="Read text from a .txt or .docx file; Hybrid also accepts legacy .doc")
     parser.add_argument("--target", choices=("keyboard", "word", "hybrid"), default="keyboard", help="Execution target (default: keyboard): simulated typing, native Word insertion, or experimental hybrid typing")
     parser.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Read and write settings from a JSON config file")
     parser.add_argument("--speed", type=float, default=argparse.SUPPRESS, help="Typing speed in words per minute")
@@ -258,6 +260,8 @@ def _warn_if_trace_path_exists(trace_path: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        parser.error("--poll-interval must be finite and positive")
     if args.hybrid_sync_trace is not None and args.target != "hybrid":
         parser.error("--hybrid-sync-trace is valid only with --target hybrid")
     if args.hybrid_sync_trace is not None and args.dry_run:
@@ -383,18 +387,31 @@ def _run_hybrid_target(args: argparse.Namespace, settings: AppSettings) -> int:
     if source_path is None:
         raise SystemExit("Hybrid mode requires an existing .docx path via --file or the positional argument.")
     try:
-        plan = load_hybrid_plan(source_path)
-    except HybridInputError as exc:
+        prepared = prepare_hybrid_source(source_path)
+    except Exception as exc:
         raise SystemExit(str(exc)) from exc
+    try:
+        try:
+            plan = load_hybrid_plan(prepared.path)
+        except HybridInputError as exc:
+            raise SystemExit(str(exc)) from exc
+        plan = replace(plan, source_path=prepared.original_path)
 
-    if args.dry_run:
-        print(_render_hybrid_dry_run(plan))
-        return 0
+        if args.dry_run:
+            print(_render_hybrid_dry_run(plan, converted_legacy_doc=prepared.converted_legacy_doc))
+            return 0
+        return _run_hybrid_plan(args, settings, plan)
+    finally:
+        prepared.cleanup()
 
+
+def _run_hybrid_plan(args: argparse.Namespace, settings: AppSettings, plan) -> int:
     print("[Hybrid mode] Experimental COM-assisted visible typing.")
     if settings.typo_rate > 0:
         print("[Hybrid mode] Typos stay within the current text run; some are corrected after a short delay.")
     print("[Hybrid mode] Checking destination...")
+    for warning in plan.warnings:
+        print(f"[Hybrid mode] Warning: {warning.kind}: {warning.detail}")
     trace = HybridSyncTrace(args.hybrid_sync_trace) if args.hybrid_sync_trace is not None else None
     outcome = "failed"
     failure: str | None = None
@@ -427,8 +444,9 @@ def _run_hybrid_target(args: argparse.Namespace, settings: AppSettings) -> int:
     return 0
 
 
-def _render_hybrid_dry_run(plan) -> str:
+def _render_hybrid_dry_run(plan, *, converted_legacy_doc: bool = False) -> str:
     unsupported = "none" if not plan.unsupported else "; ".join(f"{item.kind}: {item.detail}" for item in plan.unsupported)
+    warnings = "none" if not plan.warnings else "; ".join(f"{item.kind}: {item.detail}" for item in plan.warnings)
     return "\n".join(
         (
             "[HYBRID DRY RUN]",
@@ -437,12 +455,17 @@ def _render_hybrid_dry_run(plan) -> str:
             f"Blocks: {len(plan.blocks)}",
             f"Paragraphs: {plan.paragraph_count}",
             f"Runs: {plan.run_count}",
+            f"Inline images: {plan.image_count}",
+            f"Floating images: {plan.floating_count}",
+            f"Page breaks: {plan.page_break_count}",
+            f"Tables of contents: {plan.toc_count}",
             f"Lists: {plan.list_count}",
             f"Tables: {plan.table_count}",
             f"Cells: {plan.cell_count}",
             f"Unsupported: {unsupported}",
+            f"Image warnings: {warnings}",
             "Workflow: COM creates supported structures and formatting; Windows keyboard input types text visibly.",
-            "COM: not imported or contacted",
+            "COM: contacted for legacy .doc conversion" if converted_legacy_doc else "COM: not imported or contacted",
             "No Word document was changed.",
         )
     )

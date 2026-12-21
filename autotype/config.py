@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import warnings
@@ -92,11 +93,11 @@ class TypingConfig:
     poll_interval_seconds: float = 0.05
 
     def __post_init__(self) -> None:
-        if self.words_per_minute <= 0:
+        if not math.isfinite(self.words_per_minute) or self.words_per_minute <= 0:
             raise ValueError("words_per_minute must be positive")
-        if self.countdown_seconds < 0:
+        if not math.isfinite(self.countdown_seconds) or self.countdown_seconds < 0:
             raise ValueError("countdown_seconds must be non-negative")
-        if self.poll_interval_seconds <= 0:
+        if not math.isfinite(self.poll_interval_seconds) or self.poll_interval_seconds <= 0:
             raise ValueError("poll_interval_seconds must be positive")
 
     @property
@@ -251,14 +252,14 @@ def _validate_profile(value: Any, *, source: Path | None = None) -> None:
 def _validate_positive_number(name: str, value: Any, *, source: Path | None = None) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _config_type_error(name, "a positive number", source)
-    if float(value) <= 0:
+    if not math.isfinite(value) or float(value) <= 0:
         raise _config_range_error(name, "must be greater than 0", source)
 
 
 def _validate_non_negative_number(name: str, value: Any, *, source: Path | None = None) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _config_type_error(name, "a non-negative number", source)
-    if float(value) < 0:
+    if not math.isfinite(value) or float(value) < 0:
         raise _config_range_error(name, "must be greater than or equal to 0", source)
 
 
@@ -266,7 +267,7 @@ def _validate_typo_rate(value: Any, *, source: Path | None = None) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _config_type_error("typo_rate", "a number between 0.0 and 0.10", source)
     numeric = float(value)
-    if numeric < 0 or numeric > 0.10:
+    if not 0 <= numeric <= 0.10:
         raise _config_range_error("typo_rate", "must be between 0.0 and 0.10", source)
 
 

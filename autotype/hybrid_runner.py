@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import hashlib
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from typing import Callable
 import zlib
 
@@ -14,7 +17,7 @@ from .config import DEFAULT_PAUSE_KEY, DEFAULT_STOP_KEY
 from .controller import RunController, RunResult, RunState
 from .executors import ActionExecutor
 from .focus import FocusError, WordFocusGuard
-from .hybrid_model import HybridDocumentPlan, HybridParagraph, HybridTable
+from .hybrid_model import HybridDocumentPlan, HybridInlineImage, HybridParagraph, HybridTable, HybridPageBreak, HybridTOC
 from .hybrid_word import HybridWordAdapter, HybridWordError
 from .hotkeys import WindowsSuppressingHotkeyMonitor
 from .hybrid_corrections import (
@@ -71,26 +74,61 @@ class HybridRunner:
             plan.require_supported()
         except ValueError as exc:
             raise HybridRunError(str(exc)) from exc
+        media_scope = TemporaryDirectory(prefix="autotype-hybrid-")
         try:
-            context = self._adapter.preflight()
-        except HybridWordError as exc:
-            raise HybridRunError(self._failure_message(None, exc)) from exc
+            image_paths = _materialize_images(plan, Path(media_scope.name))
+        except Exception:
+            media_scope.cleanup()
+            raise
+        context = None
         restore_session_options = getattr(self._adapter, "restore_session_options", None)
         try:
-            self._status("✓ Microsoft Word detected")
-            self._status("✓ Active Word document is editable")
-            self._status("✓ Caret is in the main document body")
+            try:
+                context = self._adapter.preflight()
+            except HybridWordError as exc:
+                raise HybridRunError(self._failure_message(None, exc)) from exc
+            self._status("[OK] Microsoft Word detected")
+            self._status("[OK] Active Word document is editable")
+            self._status("[OK] Caret is in the main document body")
+            # A picture or table may precede the first typed segment.
+            if plan.blocks:
+                try:
+                    self._run_focus_handoff()
+                    self._focus.ensure_word_foreground()
+                    self._adapter.confirm_destination(context)
+                except (FocusError, HybridWordError, HybridRunError, OSError) as exc:
+                    raise HybridRunError(f"Hybrid stopped before editing the document. {exc}") from exc
             self._status("[Hybrid mode] Building document structure...")
+            if plan.layout and plan.blocks:
+                try:
+                    applied = self._adapter.apply_page_layout(context, plan.layout)
+                except HybridWordError as exc:
+                    raise HybridRunError(self._failure_message("page setup", exc)) from exc
+                if not applied:
+                    self._status("[Hybrid mode] Existing destination layout retained.")
             completed = 0
             last: str | None = None
             blocks = plan.blocks
+            contents = []
+            batch_guard = getattr(self._adapter, "batch_guard", None)
+            window_check = batch_guard(context) if batch_guard and not self._typo_rate and blocks else None
             for block_index, block in enumerate(blocks, start=1):
                 try:
-                    if isinstance(block, HybridParagraph):
+                    if isinstance(block, HybridTOC):
+                        last = f"table of contents {block_index}"
+                        self._focus.ensure_word_foreground()
+                        self._adapter.prepare_paragraph(context, HybridParagraph((), style_name="Normal"))
+                        contents.append((self._adapter.reserve_contents(context), block))
+                        if block_index < len(blocks):
+                            self._adapter.advance_paragraph(context)
+                    elif isinstance(block, HybridParagraph):
                         last = f"paragraph {block_index}"
                         self._adapter.prepare_paragraph(context, block)
-                        completed += self._type_paragraph(context, block, last, completed == 0)
-                        if block_index < len(blocks):
+                        completed += self._type_paragraph(context, block, last, image_paths, window_check)
+                        # Selection.InsertBreak(wdPageBreak) already leaves
+                        # Word in a fresh paragraph on the following page.
+                        ends_on_break = block.runs and isinstance(block.runs[-1], HybridPageBreak)
+                        if block_index < len(blocks) and not ends_on_break:
                             self._adapter.advance_paragraph(context)
                     else:
                         table = self._adapter.create_table(context, block)
@@ -98,14 +136,23 @@ class HybridRunner:
                             for column_index, cell in enumerate(row, start=1):
                                 last = f"table {block_index}, cell {row_index},{column_index}"
                                 self._adapter.prepare_cell(context, table, row_index, column_index, cell)
-                                completed += self._type_paragraph(context, cell.paragraphs[0], last, completed == 0)
+                                completed += self._type_paragraph(
+                                    context, cell.paragraphs[0], last, image_paths, window_check
+                                )
                         if block_index < len(blocks):
                             self._adapter.move_after_table(context, table)
                 except (HybridWordError, FocusError, HybridRunError, OSError) as exc:
                     raise HybridRunError(self._failure_message(last, exc)) from exc
+            if contents:
+                try:
+                    self._focus.ensure_word_foreground()
+                    self._status("[Hybrid mode] Generating table of contents...")
+                    self._adapter.populate_contents(context, contents)
+                except (HybridWordError, FocusError) as exc:
+                    raise HybridRunError(self._failure_message("table of contents", exc)) from exc
             return HybridRunResult(completed, last)
         finally:
-            if restore_session_options is not None:
+            if restore_session_options is not None and context is not None:
                 active_failure = sys.exc_info()[1]
                 try:
                     restore_session_options(context)
@@ -119,15 +166,37 @@ class HybridRunner:
                         raise HybridRunError(
                             f"Hybrid session completed but Word option restoration failed: {restore_failure}"
                         ) from restore_failure
+            media_scope.cleanup()
 
-    def _type_paragraph(self, context, paragraph: HybridParagraph, target: str, first: bool) -> int:
+    def _type_paragraph(
+        self,
+        context,
+        paragraph: HybridParagraph,
+        target: str,
+        image_paths: dict[HybridInlineImage, Path],
+        window_check=None,
+    ) -> int:
         completed = 0
-        for run_index, run in enumerate(paragraph.runs, start=1):
+        for run_index, item in enumerate(_split_line_breaks(paragraph.runs), start=1):
+            if item is None:
+                self._focus.ensure_word_foreground()
+                self._adapter.insert_line_break(context)
+                continue
+            if isinstance(item, HybridPageBreak):
+                self._focus.ensure_word_foreground()
+                self._adapter.insert_page_break(context)
+                continue
+            if isinstance(item, HybridInlineImage):
+                self._focus.ensure_word_foreground()
+                if item.placement is None:
+                    self._adapter.insert_inline_image(context, image_paths[item], item)
+                else:
+                    self._adapter.insert_floating_image(context, image_paths[item], item)
+                continue
+            run = item
             if not run.text:
                 continue
             self._adapter.prepare_run(context, run)
-            if first and completed == 0:
-                self._run_focus_handoff()
             self._focus.ensure_word_foreground()
             run_id = f"{target}, run {run_index}"
             lease = self._capture_lease(context, run_id)
@@ -150,7 +219,7 @@ class HybridRunner:
                 elif state == RunState.RUNNING and resume_check["paused"]:
                     resume_check["required"] = True
 
-            executor = _ResumeCheckedExecutor(self._executor, self._adapter, context, self._focus, resume_check, lease, run)
+            executor = _ResumeCheckedExecutor(self._executor, self._adapter, context, self._focus, resume_check, lease, run, window_check)
             controller = self._controller_factory(executor=executor, config=self._config, status_callback=status_callback)
             monitor = self._hotkey_monitor_factory(
                 controller=controller,
@@ -165,6 +234,7 @@ class HybridRunner:
                 monitor.close()
             if result.state == RunState.STOPPED:
                 raise HybridRunError("Hybrid typing was stopped by the emergency stop control.")
+            executor.flush()
             completed += 1
         return completed
 
@@ -295,8 +365,52 @@ def _segment_seed(seed: int | None, target: str, run_index: int) -> int | None:
     return zlib.crc32(f"{seed}:{target}:{run_index}".encode("utf-8"))
 
 
+def _split_line_breaks(items):
+    for item in items:
+        if isinstance(item, (HybridInlineImage, HybridPageBreak)) or "\n" not in item.text:
+            yield item
+            continue
+        for i, part in enumerate(item.text.split("\n")):
+            if i:
+                yield None
+            if part:
+                yield replace(item, text=part)
+
+
+def _materialize_images(plan: HybridDocumentPlan, directory: Path) -> dict[HybridInlineImage, Path]:
+    """Write each unique media payload once, without broad ZIP extraction."""
+    paths: dict[HybridInlineImage, Path] = {}
+    by_digest: dict[tuple[str, str], Path] = {}
+    for paragraph in _iter_plan_paragraphs(plan):
+        for item in paragraph.runs:
+            if not isinstance(item, HybridInlineImage):
+                continue
+            digest = hashlib.sha256(item.image_data).hexdigest()
+            suffix = Path(item.media_name).suffix.lower()
+            if not suffix or len(suffix) > 10 or not suffix[1:].isalnum():
+                suffix = ".bin"
+            key = (digest, suffix)
+            path = by_digest.get(key)
+            if path is None:
+                path = directory / f"{digest}{suffix}"
+                path.write_bytes(item.image_data)
+                by_digest[key] = path
+            paths[item] = path
+    return paths
+
+
+def _iter_plan_paragraphs(plan: HybridDocumentPlan):
+    for block in plan.blocks:
+        if isinstance(block, HybridParagraph):
+            yield block
+        elif isinstance(block, HybridTable):
+            for row in block.rows:
+                for cell in row:
+                    yield from cell.paragraphs
+
+
 class _ResumeCheckedExecutor:
-    def __init__(self, delegate: ActionExecutor, adapter: HybridWordAdapter, context, focus: WordFocusGuard, resume_check, lease, run) -> None:
+    def __init__(self, delegate: ActionExecutor, adapter: HybridWordAdapter, context, focus: WordFocusGuard, resume_check, lease, run, window_check=None) -> None:
         self._delegate = delegate
         self._adapter = adapter
         self._context = context
@@ -305,9 +419,23 @@ class _ResumeCheckedExecutor:
         self._lease = lease
         self._run = run
         self._selected_correction: DelayedCorrection | None = None
+        self._window_check = window_check
+        self._pending = ""
+
+    def flush(self) -> None:
+        if self._pending:
+            self._adapter.observe_batch(self._context, self._lease, self._pending)
+            self._pending = ""
 
     def type_text(self, text: str) -> None:
         self._revalidate_if_needed()
+        if self._window_check is not None and self._lease is not None:
+            self._window_check()
+            self._delegate.type_text(text)
+            self._pending += text
+            if len(self._pending) >= 16 or text in "\r\n\t":
+                self.flush()
+            return
         self._delegate.type_text(text)
         if self._lease is not None:
             observe = getattr(self._adapter, "observe_typed_text", None)
@@ -317,6 +445,7 @@ class _ResumeCheckedExecutor:
                 self._lease.record_text(text)
 
     def press_key(self, key: str) -> None:
+        self.flush()
         self._revalidate_if_needed()
         self._delegate.press_key(key)
         if self._lease is not None and key.upper() == "BACKSPACE":
@@ -327,6 +456,7 @@ class _ResumeCheckedExecutor:
                 self._lease.record_backspace()
 
     def execute_hybrid_correction_step(self, step: HybridCorrectionStep) -> None:
+        self.flush()
         self._revalidate_if_needed()
         if self._lease is None:
             raise HybridRunError("Hybrid delayed correction requires an owned run lease.")
@@ -346,6 +476,7 @@ class _ResumeCheckedExecutor:
     def _revalidate_if_needed(self) -> None:
         if self._resume_check["required"]:
             self._focus.ensure_word_foreground()
+            self.flush()
             if self._lease is not None and self._selected_correction is not None:
                 self._adapter.resume_delayed_selection(self._context, self._lease, self._selected_correction)
             elif self._lease is not None:

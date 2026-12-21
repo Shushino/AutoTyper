@@ -3,7 +3,7 @@ from .config import HotkeyConfig, TypingConfig
 from .controller import RunController, RunResult, RunState
 from .executors import MockExecutor, WindowsExecutor
 from .word import WordDocumentInserter, WordDryRun, WordPreflightError, WordPreflightResult
-from .hybrid_model import HybridDocumentPlan
+from .hybrid_model import HybridDocumentPlan, HybridInlineImage
 
 __all__ = [
     "Action",
@@ -22,4 +22,5 @@ __all__ = [
     "WordPreflightError",
     "WordPreflightResult",
     "HybridDocumentPlan",
+    "HybridInlineImage",
 ]

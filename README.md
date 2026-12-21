@@ -108,7 +108,8 @@ Word structures through COM, then types the source text visibly through the
 keyboard executor. It is not proof of human authorship and does not guarantee
 arbitrary DOCX or pixel-perfect fidelity. It currently supports normal and
 built-in heading paragraphs; paragraph alignment, indentation, and basic line
-spacing; logical single-level bullet and numbered lists; and rectangular,
+spacing; inline and offset-positioned floating pictures; manual page breaks; native heading-based tables
+of contents; logical single-level bullet and numbered lists; and rectangular,
 unmerged tables with deterministic visible borders. Direct run-level support
 includes bold, italic, underline, font name, point size, explicit RGB colour,
 superscript, subscript, and strikethrough. Hybrid also provides human timing,
@@ -142,8 +143,8 @@ AutoTyper-generated keystroke from a user's hotkey.
 - `--seed` makes the behavior engine deterministic for a given input
 - `--speed` sets the target words per minute
 - `--typo-rate` enables deterministic typo simulation from `0.0` to `0.10`
-- `--file` reads from an explicit `.txt` or `.docx` file
-- `--target hybrid` is experimental and accepts existing `.docx` inputs only
+- `--file` reads from an explicit `.txt` or `.docx` file; Hybrid additionally accepts legacy `.doc` through a temporary Word conversion
+- `--target hybrid` is experimental and accepts `.docx` plus legacy `.doc` inputs (legacy conversion requires Word)
 - `--progress` shows lightweight live progress during execution
 - `--no-progress` disables live progress explicitly
 - `--config` loads or saves JSON configuration
@@ -183,13 +184,13 @@ persists custom controls. CLI hotkey values apply only to that invocation unless
 ## Input Normalization
 
 - Plain strings stay plain strings.
-- Existing `.txt` and `.docx` paths passed positionally are treated as files.
+- Existing `.txt` and `.docx` paths passed positionally are treated as files; Hybrid also accepts `.doc`.
 - DOCX paragraphs and tables are normalized into canonical text using newline and tab separators; merged cell continuations remain empty grid slots instead of duplicating anchor text.
 - DOCX bulleted and numbered lists are normalized into canonical typed prefixes with consistent indentation; Word's default Symbol bullet is emitted as the portable Unicode bullet `U+2022`.
 - `--target word` bypasses this lossy keyboard normalization and inserts the source DOCX as native Word content, preserving the fixture's native lists, tables, merges, styles, and supported formatting.
 - Direct DOCX run formatting is preserved in the keyboard action stream using existing `KeyPress` toggles. Keyboard mode supports bold, italic, underline, all caps, small caps, superscript, and subscript; Hybrid has its separate COM run-formatting contract described above.
 - Blank paragraphs become empty lines in the normalized content stream.
-- Images, headers, footers, and full style inheritance are still ignored.
+- Keyboard mode still ignores images, headers, footers, and full style inheritance. Hybrid preserves inline pictures and supported anchored body pictures. Unsupported wrapping, linked images and malformed metadata produce warnings. Hybrid `.doc` dry-runs require an already-running Word instance for temporary conversion.
 
 ## Action Streams
 
@@ -225,11 +226,15 @@ Word mode is fixture-focused rather than an arbitrary-DOCX or pixel-perfect
 guarantee; custom-template/style conflict resolution and unsupported Word
 objects are outside its contract.
 
-Hybrid rejects or excludes inline images, non-empty headers/footers, nested or
+Hybrid rejects or excludes non-empty headers/footers, nested or
 merged tables, and multi-paragraph table cells. It supports only simple,
 single-level built-in lists and one paragraph per supported table cell. It does
-not reconstruct theme or automatic font colours, custom styles/templates,
-advanced typography, sections/page setup, shapes, text boxes, comments,
+support internal inline pictures in paragraphs and supported table cells,
+preserving source order and display dimensions. It resolves supported run and
+paragraph properties through source styles. New blank, unsaved documents can
+inherit single-section page size and margins. It does not reconstruct theme
+colours, full custom templates, advanced typography, multiple section layouts,
+arbitrary shapes, text boxes, comments,
 tracked changes, macros, bookmarks, or arbitrary layout fidelity.
 
 Hybrid corrections are bounded to the active text run. A delayed correction can

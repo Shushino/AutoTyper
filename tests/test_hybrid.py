@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import base64
+import shutil
 from pathlib import Path
 
 import pytest
@@ -12,14 +14,15 @@ from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
 import autotype.cli as cli_module
+import autotype.hybrid_source as hybrid_source_module
 from autotype.actions import KeyPress, TypeText
 from autotype.behaviour import apply_human_behaviour
 from autotype.config import TypingConfig
 from autotype.controller import RunResult, RunState
 from autotype.focus import FocusError, WordFocusGuard
 from autotype.hybrid_input import load_hybrid_plan
-from autotype.hybrid_model import HybridCell, HybridDocumentPlan, HybridListSpec, HybridParagraph, HybridRun, HybridTable, HybridUnsupported
-from autotype.hybrid_runner import HybridRunError, HybridRunner
+from autotype.hybrid_model import HybridCell, HybridDocumentPlan, HybridInlineImage, HybridListSpec, HybridParagraph, HybridRun, HybridTable, HybridUnsupported
+from autotype.hybrid_runner import HybridRunError, HybridRunner, _materialize_images
 from autotype.hybrid_word import HybridRunLease, HybridWordAdapter, HybridWordError, HybridSyncTrace
 
 
@@ -82,6 +85,87 @@ def test_hybrid_parser_extracts_supported_document_features(tmp_path: Path) -> N
     assert not plan.unsupported
 
 
+def test_hybrid_parser_preserves_inline_image_order_and_dimensions(tmp_path: Path) -> None:
+    image_path = tmp_path / "pixel.png"
+    image_path.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ))
+    path = tmp_path / "ordered-image.docx"
+    doc = Document()
+    paragraph = doc.add_paragraph()
+    paragraph.add_run("before")
+    paragraph.add_run().add_picture(str(image_path), width=Inches(1), height=Inches(2))
+    paragraph.add_run("after")
+    table = doc.add_table(rows=1, cols=1)
+    cell_run = table.cell(0, 0).paragraphs[0].add_run("cell")
+    cell_run.add_picture(str(image_path), width=Inches(0.5), height=Inches(0.5))
+    doc.save(path)
+
+    plan = load_hybrid_plan(path)
+    paragraph_items = plan.blocks[0].runs
+    assert [type(item) for item in paragraph_items] == [HybridRun, HybridInlineImage, HybridRun]
+    assert paragraph_items[1].width_emu == 914400
+    assert paragraph_items[1].height_emu == 1828800
+    assert plan.blocks[1].rows[0][0].paragraphs[0].runs[1].width_emu == 457200
+    assert plan.image_count == 2
+    assert not plan.warnings
+
+
+def test_hybrid_image_materialization_deduplicates_media_payloads(tmp_path: Path) -> None:
+    image = HybridInlineImage("word/media/image1.png", b"same", 12700, 12700)
+    repeated = HybridInlineImage("word/media/image1.png", b"same", 25400, 25400)
+    plan = HybridDocumentPlan(Path("source.docx"), (HybridParagraph((image, repeated)),))
+    paths = _materialize_images(plan, tmp_path)
+    assert paths[image] == paths[repeated]
+    assert paths[image].read_bytes() == b"same"
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_legacy_doc_source_converts_read_only_and_cleans_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "legacy.doc"
+    source.write_bytes(b"legacy")
+    converted = _docx(tmp_path)
+
+    class FakeDocument:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def SaveAs2(self, target, FileFormat):
+            assert FileFormat == 12
+            shutil.copyfile(converted, target)
+
+        def Close(self, SaveChanges):
+            assert SaveChanges == 0
+            self.closed = True
+
+    class FakeDocuments:
+        def __init__(self) -> None:
+            self.document = FakeDocument()
+
+        def Open(self, path, **kwargs):
+            assert kwargs == {"ReadOnly": True, "AddToRecentFiles": False, "Visible": False}
+            assert path == str(source.resolve())
+            return self.document
+
+    class FakeApplication:
+        def __init__(self) -> None:
+            self.Documents = FakeDocuments()
+
+    app = FakeApplication()
+    monkeypatch.setattr(hybrid_source_module.os, "name", "nt")
+    monkeypatch.setattr(hybrid_source_module, "_load_active_object", lambda: lambda _: app)
+    prepared = hybrid_source_module.prepare_hybrid_source(source)
+    try:
+        assert prepared.converted_legacy_doc
+        assert prepared.path.suffix == ".docx"
+        assert prepared.path.is_file()
+        assert source.read_bytes() == b"legacy"
+        assert app.Documents.document.closed
+    finally:
+        prepared.cleanup()
+    assert not prepared.path.exists()
+
+
 def test_hybrid_parser_converts_docx_measurements_to_points(tmp_path: Path) -> None:
     path = tmp_path / "measurements.docx"
     doc = Document()
@@ -103,7 +187,9 @@ def test_hybrid_parser_converts_docx_measurements_to_points(tmp_path: Path) -> N
     assert exact_plan.left_indent == 72.0
     assert exact_plan.first_line_indent == 18.0
     assert exact_plan.line_spacing == 12.0
+    assert exact_plan.line_spacing_multiple is None
     assert relative_plan.line_spacing is None
+    assert relative_plan.line_spacing_multiple == 1.5
     assert table_plan.column_widths == (72.0, 144.0)
 
 
@@ -426,6 +512,8 @@ class _FakeDocument:
 
 class _FakeOptions:
     AutoFormatAsYouTypeApplyNumberedLists = True
+    AutoFormatAsYouTypeReplaceQuotes = True
+    AutoFormatAsYouTypeApplyInternetFormatting = True
 
 
 class _FakeAutoCorrect:
@@ -476,6 +564,27 @@ def test_hybrid_preflight_scopes_autocorrect_replacements_and_restores_them() ->
     assert app.AutoCorrect.ReplaceText is True
     assert app.AutoCorrect.ReplaceTextFromSpellingChecker is False
     assert app.AutoCorrect.CorrectSentenceCaps is True
+
+
+def test_hybrid_preflight_scopes_smart_quote_replacement_and_restores_it() -> None:
+    app = _FakeApp()
+    app.Options.AutoFormatAsYouTypeReplaceQuotes = True
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+
+    context = adapter.preflight()
+    assert app.Options.AutoFormatAsYouTypeReplaceQuotes is False
+    adapter.restore_session_options(context)
+    assert app.Options.AutoFormatAsYouTypeReplaceQuotes is True
+
+
+def test_hybrid_preflight_scopes_internet_autoforwarding_and_restores_it() -> None:
+    app = _FakeApp()
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+
+    context = adapter.preflight()
+    assert app.Options.AutoFormatAsYouTypeApplyInternetFormatting is False
+    adapter.restore_session_options(context)
+    assert app.Options.AutoFormatAsYouTypeApplyInternetFormatting is True
 
 
 @pytest.mark.parametrize("original", [False, True])
@@ -682,7 +791,7 @@ def test_hybrid_adapter_preserves_unspecified_run_typography() -> None:
 
     assert app.Selection.Font.Name == "keep-font"
     assert app.Selection.Font.Size == 17.0
-    assert app.Selection.Font.Color == 0xABCDEF
+    assert app.Selection.Font.Color == 0
 
 
 def test_hybrid_adapter_resets_character_effects_between_runs() -> None:
@@ -1040,7 +1149,23 @@ def test_hybrid_adapter_cell_target_excludes_end_marker() -> None:
     assert cell_range.selected is True
 
 
+@pytest.mark.parametrize("selected", [True, False])
+def test_countdown_rejects_changed_insertion_point(selected):
+    app = _FakeApp()
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+    context = adapter.preflight()
+    adapter.confirm_destination(context)
+    app.Selection.End += 1
+    if not selected:
+        app.Selection.Start = app.Selection.End
+    with pytest.raises(HybridWordError, match="collapsed|moved"):
+        adapter.confirm_destination(context)
+
+
 class _RecordingAdapter:
+    def confirm_destination(self, context):
+        pass
+
     def __init__(self, events: list[str]) -> None:
         self.events = events
 
@@ -1132,7 +1257,7 @@ def test_hybrid_runner_orders_structure_format_focus_and_typing() -> None:
     )
     result = runner.run(plan)
     assert result.completed_targets == 1
-    assert events[:4] == ["preflight", "paragraph", "format:Hi", "focus"]
+    assert events[:5] == ["preflight", "focus", "paragraph", "format:Hi", "focus"]
     assert events[-2:] == ["type:H", "type:i"]
 
 
@@ -1154,7 +1279,7 @@ def test_hybrid_runner_does_not_mask_failure_when_option_restore_fails() -> None
         executor=_RecordingExecutor(events), typing_config=TypingConfig(words_per_minute=1000, countdown_seconds=0),
         profile="precise", seed=1, hotkey_monitor_factory=_NoopMonitor, status=lambda _: None,
     )
-    with pytest.raises(HybridRunError, match="partially modified") as failure:
+    with pytest.raises(HybridRunError, match="before editing") as failure:
         runner.run(HybridDocumentPlan(Path("source.docx"), (HybridParagraph((HybridRun("Hi"),)),)))
     assert any("restore failed" in note for note in getattr(failure.value, "__notes__", ()))
 
@@ -1180,11 +1305,41 @@ def test_hybrid_runner_handoff_precedes_first_focus_check_and_typing() -> None:
     )
     runner.run(plan)
 
-    assert events[:8] == [
-        "preflight", "paragraph", "format:Hi", "handoff-instruction", "handoff-countdown",
+    assert events[:9] == [
+        "preflight", "handoff-instruction", "handoff-countdown", "focus", "paragraph", "format:Hi",
         "focus", "typing-status", "typing-controller",
     ]
     assert events[-2:] == ["type:H", "type:i"]
+
+
+@pytest.mark.parametrize("in_table", [False, True])
+def test_image_first_handoff_and_cleanup(in_table: bool) -> None:
+    events = []
+    paths = []
+
+    class Pictures(_RecordingAdapter):
+        def insert_inline_image(self, context, path, image):
+            assert path.read_bytes() == image.image_data
+            paths.append(path)
+            events.append("picture")
+
+    image = HybridInlineImage("word/media/logo.png", b"logo", 12700, 12700)
+    first = HybridParagraph((image,))
+    if in_table:
+        first = HybridTable(((HybridCell((first,)),),))
+    plan = HybridDocumentPlan(Path("source.docx"), (first, HybridParagraph((HybridRun("A"), image, HybridRun("B")))))
+    runner = HybridRunner(
+        adapter=Pictures(events), focus_guard=WordFocusGuard(lambda: events.append("focus") is None),
+        executor=_RecordingExecutor(events), typing_config=TypingConfig(countdown_seconds=5),
+        profile="precise", seed=1, hotkey_monitor_factory=_NoopMonitor,
+        controller_factory=lambda executor, config, status_callback: _HandoffController(executor, status_callback, events),
+        status=lambda _: None,
+    )
+    assert runner.run(plan).completed_targets == 2
+    assert events[:3] == ["preflight", "handoff-countdown", "focus"]
+    assert events.count("handoff-countdown") == 1
+    assert [e for e in events if e == "picture" or e.startswith("type:")] == ["picture", "type:A", "picture", "type:B"]
+    assert paths[0] == paths[1] and not paths[0].parent.exists()
 
 
 def test_hybrid_runner_failed_focus_after_handoff_does_not_type() -> None:
@@ -1200,10 +1355,11 @@ def test_hybrid_runner_failed_focus_after_handoff_does_not_type() -> None:
         profile="precise", seed=None, hotkey_monitor_factory=_NoopMonitor, controller_factory=controller_factory,
         status=lambda message: events.append(message),
     )
-    with pytest.raises(HybridRunError, match="partially modified"):
+    with pytest.raises(HybridRunError, match="before editing"):
         runner.run(plan)
 
     assert "handoff-countdown" in events
+    assert "paragraph" not in events
     assert not any(item.startswith("type:") for item in events)
 
 
@@ -1226,8 +1382,26 @@ def test_hybrid_runner_keeps_focus_check_for_later_segments() -> None:
     runner.run(plan)
 
     assert events.count("handoff-countdown") == 1
-    assert events.count("focus") == 2
+    assert events.count("focus") == 3
     assert [item for item in events if item.startswith("type:")] == ["type:A", "type:B"]
+
+
+def test_trailing_page_break_does_not_add_an_empty_paragraph():
+    from autotype.hybrid_model import HybridPageBreak
+    events = []
+    class Breaks(_RecordingAdapter):
+        def insert_page_break(self, context):
+            events.append("page")
+
+    runner = HybridRunner(
+        adapter=Breaks(events), focus_guard=WordFocusGuard(lambda: True),
+        executor=_RecordingExecutor(events), typing_config=TypingConfig(countdown_seconds=0),
+        profile="precise", seed=1, hotkey_monitor_factory=_NoopMonitor, status=lambda _: None,
+    )
+    runner.run(HybridDocumentPlan(Path("source.docx"), (
+        HybridParagraph((HybridPageBreak(),)), HybridParagraph(()), HybridParagraph(()),
+    )))
+    assert events == ["preflight", "paragraph", "page", "paragraph", "advance", "paragraph"]
 
 
 def test_hybrid_runner_preserves_paragraph_table_paragraph_transition() -> None:
@@ -1265,7 +1439,7 @@ def test_hybrid_runner_stops_before_typing_after_focus_loss() -> None:
         executor=_RecordingExecutor(events), typing_config=TypingConfig(words_per_minute=1000, countdown_seconds=0),
         profile="precise", seed=None, hotkey_monitor_factory=_NoopMonitor, status=lambda _: None,
     )
-    with pytest.raises(HybridRunError, match="partially modified"):
+    with pytest.raises(HybridRunError, match="before editing"):
         runner.run(plan)
     assert not any(item.startswith("type:") for item in events)
 
@@ -1338,6 +1512,24 @@ def test_hybrid_rejects_unsafe_navigation_actions_before_typing(monkeypatch: pyt
     with pytest.raises(HybridRunError, match="unsafe cursor-navigation"):
         runner.run(HybridDocumentPlan(Path("source.docx"), (HybridParagraph((HybridRun("text"),)),)))
     assert not any(item.startswith("type:") for item in events)
+
+
+def test_observe_waits_for_delayed_word_caret_without_replaying(monkeypatch):
+    app = _FakeApp()
+    adapter = HybridWordAdapter(active_object=lambda _: app)
+    context = adapter.preflight()
+    start = app.Selection.Start
+    lease = HybridRunLease(context.document, "test", start, start)
+    checks = []
+
+    def deliver_key(seconds):
+        app.Selection.Start = app.Selection.End = start + 1
+
+    monkeypatch.setattr("autotype.hybrid_word.time.sleep", deliver_key)
+    monkeypatch.setattr(adapter, "_reconcile_owned_text", lambda ctx, state: checks.append(state.rendered_text))
+    adapter.observe_typed_text(context, lease, "x")
+    assert checks == ["x"]
+    assert lease.logical_caret == start + 1
 
 
 def test_hybrid_run_lease_tracks_local_text_and_rejects_cross_run_backspace() -> None:

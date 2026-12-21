@@ -6,6 +6,7 @@ This adapter never launches, closes, saves, or rolls back Microsoft Word.
 from __future__ import annotations
 
 import math
+import time
 import os
 import hashlib
 import json
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from .hybrid_corrections import DelayedCorrection
-from .hybrid_model import HybridCell, HybridParagraph, HybridRun, HybridTable
+from .hybrid_model import HybridCell, HybridInlineImage, HybridParagraph, HybridRun, HybridTable
 from .word import WordPreflightError, _load_active_object, _selection_is_in_table
 
 
@@ -117,11 +118,14 @@ class HybridWordContext:
     document: object
     selection: object
     numbered_list_autoformat_original: bool | None = None
+    autocorrect_replace_quotes_original: bool | None = None
+    autoformat_internet_original: bool | None = None
     autocorrect_replace_text_original: bool | None = None
     autocorrect_replace_spelling_original: bool | None = None
     autocorrect_correct_sentence_caps_original: bool | None = None
     number_gallery_level: object | None = None
     number_gallery_start_original: int | None = None
+    initial_start: int = 0
 
 
 @dataclass(slots=True)
@@ -263,6 +267,30 @@ class HybridWordAdapter:
                 **fields,
             )
 
+    def _validate_destination(self, document, selection) -> int:
+        try:
+            if bool(document.ReadOnly):
+                raise HybridWordError("The active Word document is read-only.")
+            if int(document.ProtectionType) != self._WD_NO_PROTECTION:
+                raise HybridWordError("The active Word document is protected.")
+            start = int(selection.Start)
+            if start != int(selection.End):
+                raise HybridWordError("Select a collapsed insertion point; hybrid mode will not replace selected text.")
+            if int(selection.StoryType) != self._WD_MAIN_TEXT_STORY:
+                raise HybridWordError("The insertion point must be in the main document body.")
+            if _selection_is_in_table(selection):
+                raise HybridWordError("The initial insertion point must not be inside a Word table.")
+            return start
+        except HybridWordError:
+            raise
+        except Exception as exc:
+            raise HybridWordError("Could not validate the active Word destination.") from exc
+
+    def confirm_destination(self, context: HybridWordContext) -> None:
+        start = self._validate_destination(context.document, self._selection(context))
+        if start != context.initial_start:
+            raise HybridWordError("The insertion point moved during the countdown.")
+
     def preflight(self) -> HybridWordContext:
         if os.name != "nt":
             raise HybridWordError("Hybrid mode requires Windows and Microsoft Word.")
@@ -285,21 +313,7 @@ class HybridWordAdapter:
             raise HybridWordError("Microsoft Word has no active document or selection.") from exc
         if document is None or selection is None:
             raise HybridWordError("Microsoft Word has no active document or selection.")
-        try:
-            if bool(document.ReadOnly):
-                raise HybridWordError("The active Word document is read-only.")
-            if int(document.ProtectionType) != self._WD_NO_PROTECTION:
-                raise HybridWordError("The active Word document is protected.")
-            if int(selection.Start) != int(selection.End):
-                raise HybridWordError("Select a collapsed insertion point; hybrid mode will not replace selected text.")
-            if int(selection.StoryType) != self._WD_MAIN_TEXT_STORY:
-                raise HybridWordError("The insertion point must be in the main document body.")
-            if _selection_is_in_table(selection):
-                raise HybridWordError("The initial insertion point must not be inside a Word table.")
-        except HybridWordError:
-            raise
-        except Exception as exc:
-            raise HybridWordError("Could not validate the active Word destination.") from exc
+        initial_start = self._validate_destination(document, selection)
         options = None
         autocorrect = None
         captured: list[tuple[object, str, bool]] = []
@@ -315,6 +329,12 @@ class HybridWordAdapter:
                 raise HybridWordError(
                     "Could not disable Word's numbered-list AutoFormat-as-you-type option before Hybrid mutation."
                 ) from exc
+            original_replace_quotes = self._capture_optional_session_option(
+                options, "AutoFormatAsYouTypeReplaceQuotes"
+            )
+            original_internet_formatting = self._capture_optional_session_option(
+                options, "AutoFormatAsYouTypeApplyInternetFormatting"
+            )
             original_replace_text = self._capture_optional_session_option(
                 autocorrect, "ReplaceText"
             )
@@ -344,6 +364,10 @@ class HybridWordAdapter:
             ) from exc
 
         captured.append((options, "AutoFormatAsYouTypeApplyNumberedLists", original_numbered_lists))
+        if original_replace_quotes is not None:
+            captured.append((options, "AutoFormatAsYouTypeReplaceQuotes", original_replace_quotes))
+        if original_internet_formatting is not None:
+            captured.append((options, "AutoFormatAsYouTypeApplyInternetFormatting", original_internet_formatting))
         if original_replace_text is not None:
             captured.append((autocorrect, "ReplaceText", original_replace_text))
         if original_replace_spelling is not None:
@@ -375,11 +399,14 @@ class HybridWordAdapter:
             document,
             selection,
             original_numbered_lists,
+            original_replace_quotes,
+            original_internet_formatting,
             original_replace_text,
             original_replace_spelling,
             original_sentence_caps,
             number_gallery_level,
             original_gallery_start,
+            initial_start=initial_start,
         )
 
     def restore_session_options(self, context: HybridWordContext) -> None:
@@ -392,6 +419,8 @@ class HybridWordAdapter:
         autocorrect = context.application.AutoCorrect
         values = (
             (options, "AutoFormatAsYouTypeApplyNumberedLists", context.numbered_list_autoformat_original),
+            (options, "AutoFormatAsYouTypeReplaceQuotes", context.autocorrect_replace_quotes_original),
+            (options, "AutoFormatAsYouTypeApplyInternetFormatting", context.autoformat_internet_original),
             (autocorrect, "ReplaceText", context.autocorrect_replace_text_original),
             (autocorrect, "ReplaceTextFromSpellingChecker", context.autocorrect_replace_spelling_original),
             (autocorrect, "CorrectSentenceCaps", context.autocorrect_correct_sentence_caps_original),
@@ -425,10 +454,29 @@ class HybridWordAdapter:
         except Exception as exc:
             raise HybridWordError(f"Could not read Word AutoCorrect option {name} before Hybrid mutation.") from exc
 
+    def apply_page_layout(self, context, layout) -> bool:
+        doc = context.document
+        try:
+            if (doc.Content.End != 1 or doc.Sections.Count != 1 or doc.Shapes.Count
+                    or doc.Path or context.initial_start != 0):
+                return False
+            setup = doc.PageSetup
+            setup.PageWidth = layout.width
+            setup.PageHeight = layout.height
+            setup.TopMargin = layout.top
+            setup.BottomMargin = layout.bottom
+            setup.LeftMargin = layout.left
+            setup.RightMargin = layout.right
+            return True
+        except Exception as exc:
+            raise HybridWordError(f"Could not apply the source page layout: {exc}") from exc
+
     def prepare_paragraph(self, context: HybridWordContext, paragraph: HybridParagraph) -> None:
         selection = self._selection(context)
         self._apply_paragraph(selection, paragraph)
         self._apply_list_context(context, selection, paragraph.list_spec)
+        if paragraph.mark is not None:
+            self.prepare_run(context, paragraph.mark)
 
     def revalidate(self, context: HybridWordContext) -> None:
         """Confirm the same live destination remains available after a pause."""
@@ -457,8 +505,11 @@ class HybridWordAdapter:
                 if not math.isfinite(font_size) or font_size <= 0:
                     raise HybridWordError(f"Hybrid run has invalid font size {run.font_size!r} pt.")
                 font.Size = font_size
-            if run.font_color is not None:
-                font.Color = self._word_color(run.font_color)
+            # Hybrid destinations start from Word's default styles, which can
+            # introduce theme blue into an otherwise black-and-white source.
+            # Apply an explicit black fallback when the source has no direct
+            # RGB colour.
+            font.Color = self._word_color(run.font_color if run.font_color is not None else 0)
             font.Superscript = run.superscript
             font.Subscript = run.subscript and not run.superscript
             font.StrikeThrough = run.strikethrough
@@ -467,6 +518,146 @@ class HybridWordAdapter:
         except Exception as exc:
             detail = self._com_error_detail(exc)
             raise HybridWordError(f"Microsoft Word failed while applying hybrid run typography: {detail}") from exc
+
+    def insert_line_break(self, context):
+        selection = self._selection(context)
+        try:
+            if selection.Start != selection.End or selection.StoryType != self._WD_MAIN_TEXT_STORY:
+                raise HybridWordError("A manual line break requires a collapsed body caret.")
+            selection.InsertBreak(6)  # wdLineBreak
+        except Exception as exc:
+            raise HybridWordError(f"Could not insert a manual line break: {exc}") from exc
+
+    def insert_page_break(self, context: HybridWordContext) -> None:
+        selection = self._selection(context)
+        try:
+            self._validate_destination(context.document, selection)
+            selection.InsertBreak(7)  # wdPageBreak
+        except Exception as exc:
+            raise HybridWordError(f"Could not insert page break: {exc}") from exc
+
+    def reserve_contents(self, context: HybridWordContext) -> int:
+        selection = self._selection(context)
+        return self._validate_destination(context.document, selection)
+
+    def populate_contents(self, context: HybridWordContext, contents) -> None:
+        """Fill blank paragraphs from the end so earlier offsets remain valid."""
+        self.revalidate(context)
+        try:
+            doc = context.document
+            created = []
+            for position, spec in reversed(contents):
+                point = doc.Range(position, position)
+                if point.Paragraphs.Item(1).Range.Text != "\r":
+                    raise HybridWordError("The reserved contents paragraph changed.")
+                toc = doc.TablesOfContents.Add(
+                    Range=point, UseHeadingStyles=True, UpperHeadingLevel=spec.first_level,
+                    LowerHeadingLevel=spec.last_level, UseHyperlinks=spec.hyperlinks,
+                    IncludePageNumbers=True, RightAlignPageNumbers=True,
+                )
+                self._configure_contents(toc, spec)
+                created.append(toc)
+            doc.Repaginate()
+            for toc in created:
+                toc.UpdatePageNumbers()
+        except Exception as exc:
+            raise HybridWordError(f"Could not create the Word table of contents: {exc}") from exc
+
+    @staticmethod
+    def _configure_contents(toc, spec):
+        # Word can ignore Add's hyperlink flag. Rebuild only the supported
+        # switches, never execute a field instruction taken verbatim from input.
+        field = toc.Range.Fields.Item(1)
+        if not field.Code.Text.strip().upper().startswith("TOC "):
+            raise HybridWordError("Word returned an unexpected contents field.")
+        code = f' TOC \\o "{spec.first_level}-{spec.last_level}"'
+        if spec.hyperlinks:
+            code += r" \h"
+        if spec.hide_web_page_numbers:
+            code += r" \z"
+        if spec.use_outline_levels:
+            code += r" \u"
+        field.Code.Text = code + " "
+        toc.Update()
+        if bool(toc.UseHyperlinks) != spec.hyperlinks:
+            raise HybridWordError("Word did not apply the requested TOC hyperlink setting.")
+
+    def insert_floating_image(self, context, image_path, image):
+        selection = self._selection(context)
+        pos = image.placement
+        try:
+            start = self._validate_destination(context.document, selection)
+            old_end = int(context.document.Content.End)
+            paragraph_start = int(selection.Range.Paragraphs.Item(1).Range.Start)
+            # Shapes.AddPicture can attach to the *preceding* paragraph when
+            # the current one is empty. Pin the picture at the caret first.
+            shape = context.document.InlineShapes.AddPicture(
+                FileName=str(image_path), LinkToFile=False, SaveWithDocument=True,
+                Range=selection.Range.Duplicate,
+            ).ConvertToShape()
+            shape.LockAspectRatio = False
+            shape.Width = image.width_emu / 12700
+            shape.Height = image.height_emu / 12700
+            wrap = shape.WrapFormat
+            wrap.Type = {"Square": 0, "Front": 3, "TopAndBottom": 4, "Behind": 5}[pos.wrap]
+            if pos.wrap == "Square":
+                wrap.Side = {"bothSides": 0, "left": 1, "right": 2, "largest": 3}[pos.side]
+            wrap.AllowOverlap = pos.overlap
+            for edge, distance in zip(("Top", "Bottom", "Left", "Right"), pos.distances):
+                setattr(wrap, "Distance" + edge, distance / 12700)
+            shape.RelativeHorizontalPosition = {"margin": 0, "page": 1, "column": 2, "character": 3}[pos.horizontal]
+            shape.RelativeVerticalPosition = {"margin": 0, "page": 1, "paragraph": 2, "line": 3}[pos.vertical]
+            shape.Left = pos.left / 12700
+            shape.Top = pos.top / 12700
+            shape.LockAnchor = pos.locked
+            # In print layout Word may allocate a hidden story position for
+            # the anchor. Only advance for a verified non-text position.
+            anchor = int(shape.Anchor.Start)
+            if int(shape.Anchor.Paragraphs.Item(1).Range.Start) != paragraph_start:
+                raise HybridWordError("Word anchored the picture to a different paragraph.")
+            if (anchor <= start and int(context.document.Content.End) == old_end + 1
+                    and context.document.Range(anchor, anchor + 1).Text == ""):
+                start += 1
+            selection.SetRange(start, start)
+            if selection.Start != start or selection.End != start:
+                raise HybridWordError("Word moved the floating picture caret.")
+        except Exception as exc:
+            raise HybridWordError(f"Could not place floating picture {image.media_name}: {exc}") from exc
+
+    def insert_inline_image(self, context: HybridWordContext, image_path: Path, image: HybridInlineImage) -> None:
+        """Insert one source-order inline picture and restore a collapsed caret after it."""
+        selection = self._selection(context)
+        try:
+            if not image_path.is_file():
+                raise HybridWordError(f"Hybrid image materialization is missing: {image_path}")
+            if int(selection.Start) != int(selection.End):
+                raise HybridWordError("Hybrid requires a collapsed caret before inserting an inline image.")
+            if int(selection.StoryType) != self._WD_MAIN_TEXT_STORY:
+                raise HybridWordError("Hybrid image insertion must remain in the main document story.")
+            width = float(image.width_emu) / 12700.0
+            height = float(image.height_emu) / 12700.0
+            if not math.isfinite(width) or not math.isfinite(height) or width <= 0 or height <= 0:
+                raise HybridWordError("Hybrid inline image has invalid OOXML dimensions.")
+            insertion_range = selection.Range.Duplicate
+            insertion_range.Collapse(self._WD_COLLAPSE_END)
+            shape = context.document.InlineShapes.AddPicture(
+                str(image_path), LinkToFile=False, SaveWithDocument=True, Range=insertion_range
+            )
+            try:
+                shape.LockAspectRatio = False
+            except Exception:
+                pass
+            shape.Width = width
+            shape.Height = height
+            end = int(shape.Range.End)
+            selection.SetRange(end, end)
+            if int(selection.Start) != end or int(selection.End) != end:
+                raise HybridWordError("Word did not restore a collapsed caret after inline image insertion.")
+        except HybridWordError:
+            raise
+        except Exception as exc:
+            detail = self._com_error_detail(exc)
+            raise HybridWordError(f"Microsoft Word failed while inserting inline image {image.media_name}: {detail}") from exc
 
     def capture_run_lease(self, context: HybridWordContext, target: str) -> HybridRunLease:
         selection = self._selection(context)
@@ -730,19 +921,59 @@ class HybridWordAdapter:
         except Exception as exc:
             raise HybridWordError("Could not restore the hybrid correction caret.") from exc
 
+    def batch_guard(self, context: HybridWordContext):
+        """Bind fast typing to this Word window. Fall back to strict sync if unavailable."""
+        if self._sync_trace is not None:
+            return None
+        try:
+            from win32gui import GetForegroundWindow
+            handle = int(context.application.ActiveWindow.Hwnd)
+        except (ImportError, AttributeError, TypeError, ValueError):
+            return None
+
+        def check():
+            if not handle or GetForegroundWindow() != handle:
+                raise HybridWordError("The destination Word window lost focus.")
+        return check
+
+    def observe_batch(self, context, lease, text):
+        # Only append-only runs use this path. Never replay input on lag.
+        lease.record_text(text)
+        deadline = time.monotonic() + 0.25
+        while True:
+            selection = self._selection(context)
+            caret = int(selection.Start)
+            if caret >= lease.logical_caret or time.monotonic() >= deadline:
+                break
+            if int(selection.End) != caret or caret < lease.logical_caret - len(text):
+                break
+            time.sleep(0.01)
+        self._reconcile_owned_text(context, lease)
+
     def observe_typed_text(self, context: HybridWordContext, lease: HybridRunLease, text: str) -> None:
         """Record text using Word's observed caret when it is available."""
         selection = self._selection(context)
+        # SendInput can return before Word consumes the key. Wait only for
+        # an unchanged, collapsed caret. Never send the key a second time.
+        caret = int(selection.Start)
+        if caret == lease.logical_caret and int(selection.End) == caret:
+            deadline = time.monotonic() + 0.25
+            while caret == lease.logical_caret and time.monotonic() < deadline:
+                time.sleep(0.01)
+                selection = self._selection(context)
+                caret = int(selection.Start)
+                if int(selection.End) != caret:
+                    raise HybridWordError("Hybrid typing stopped because Word has an unexpected selection.")
         self._trace(
             "typed-text-observed",
             lease=lease,
             selection=selection,
             phase="typing",
             typed_length=len(text),
-            observed_word_caret=int(selection.Start),
+            observed_word_caret=caret,
         )
         try:
-            lease.record_text(text, observed_caret=int(selection.Start))
+            lease.record_text(text, observed_caret=caret)
             self._reconcile_owned_text(context, lease)
         except HybridWordError as exc:
             self._trace("typed-text-failed", lease=lease, selection=selection, error=exc, phase="typing")
@@ -949,6 +1180,13 @@ class HybridWordAdapter:
             if paragraph.style_name is not None:
                 selection.Style = paragraph.style_name
             fmt = selection.ParagraphFormat
+            for attr, value in (("SpaceBefore", paragraph.space_before), ("SpaceAfter", paragraph.space_after),
+                                ("KeepWithNext", paragraph.keep_next), ("KeepTogether", paragraph.keep_together),
+                                ("RightIndent", paragraph.right_indent)):
+                if value is not None:
+                    setattr(fmt, attr, value)
+            if paragraph.page_break_before is not None:
+                fmt.PageBreakBefore = paragraph.page_break_before
             if paragraph.alignment is not None:
                 fmt.Alignment = paragraph.alignment
             if paragraph.left_indent is not None:
@@ -957,6 +1195,9 @@ class HybridWordAdapter:
                 fmt.FirstLineIndent = paragraph.first_line_indent
             if paragraph.line_spacing is not None:
                 fmt.LineSpacing = paragraph.line_spacing
+            elif paragraph.line_spacing_multiple is not None:
+                fmt.LineSpacingRule = 5  # wdLineSpaceMultiple
+                fmt.LineSpacing = paragraph.line_spacing_multiple * 12.0
         except Exception as exc:
             raise HybridWordError("Could not establish hybrid paragraph formatting.") from exc
 

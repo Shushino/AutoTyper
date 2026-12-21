@@ -45,6 +45,14 @@ def test_unicode_character_injection_uses_scan_code_and_unicode_flags(monkeypatc
     ]
 
 
+def test_supplementary_character_sends_both_utf16_units(monkeypatch) -> None:
+    executor = WindowsExecutor.__new__(WindowsExecutor)
+    calls = []
+    monkeypatch.setattr(executor, "_send_input", lambda *args: calls.append(args))
+    executor.type_text("\U0001f600")
+    assert [call[2] for call in calls] == [0xD83D, 0xD83D, 0xDE00, 0xDE00]
+
+
 def test_press_key_supports_chords(monkeypatch) -> None:
     executor = WindowsExecutor.__new__(WindowsExecutor)
     calls: list[tuple[int, int, int, int]] = []
