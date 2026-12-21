@@ -226,7 +226,11 @@ Word mode is fixture-focused rather than an arbitrary-DOCX or pixel-perfect
 guarantee; custom-template/style conflict resolution and unsupported Word
 objects are outside its contract.
 
-Hybrid rejects or excludes non-empty headers/footers, nested or
+Hybrid recreates single-section text headers and footers, first-page and
+odd/even variants, and live Word page-number fields in a new blank, unsaved
+destination. Use `--target hybrid --dry-run` to check detected variants,
+field counts and blocking structures before typing. Hybrid rejects or
+excludes complex header/footer content, nested or
 merged tables, and multi-paragraph table cells. It supports only simple,
 single-level built-in lists and one paragraph per supported table cell. It does
 support internal inline pictures in paragraphs and supported table cells,

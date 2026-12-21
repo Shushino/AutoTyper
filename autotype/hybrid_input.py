@@ -7,7 +7,7 @@ import posixpath
 import re
 import zipfile
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from .input import _ListTemplate, _build_list_templates, _explicit_list_spec
 from .hybrid_model import (
     HybridCell, HybridDocumentPlan, HybridInlineImage, HybridListSpec, HybridParagraph, HybridRun, HybridTable,
     HybridUnsupported, HybridTOC, HybridPageBreak, PageLayout, PicturePlacement,
+    PageField, PageStory, PageStories,
 )
 
 
@@ -209,8 +210,11 @@ def load_hybrid_plan(path: Path) -> HybridDocumentPlan:
     unsupported: list[HybridUnsupported] = []
     warnings: list[HybridUnsupported] = []
     image_catalog = _ImageCatalog(source)
-    if any(paragraph.text for section in document.sections for paragraph in section.header.paragraphs + section.footer.paragraphs):
-        unsupported.append(HybridUnsupported("headers/footers", "non-empty headers or footers are not supported"))
+    stories = None
+    try:
+        stories = _page_stories(document)
+    except ValueError as exc:
+        unsupported.append(HybridUnsupported("headers/footers", str(exc)))
 
     blocks = []
     templates_by_num_id, _templates_by_style_id = _build_list_templates(document)
@@ -269,7 +273,109 @@ def load_hybrid_plan(path: Path) -> HybridDocumentPlan:
                   section.bottom_margin, section.left_margin, section.right_margin)
         if all(v is not None for v in values):
             layout = PageLayout(*(v.pt for v in values))
-    return HybridDocumentPlan(source.resolve(), tuple(blocks), tuple(unsupported), tuple(warnings), layout)
+    return HybridDocumentPlan(source.resolve(), tuple(blocks), tuple(unsupported), tuple(warnings), layout, stories)
+
+
+def _page_field(code, formatting):
+    # Parse an allowlist. Never pass source field instructions to Word.
+    parts = code.split()
+    if not parts or parts[0].upper() not in {"PAGE", "NUMPAGES", "SECTIONPAGES"}:
+        raise ValueError("only PAGE, NUMPAGES and SECTIONPAGES fields are supported")
+    number_format = ""
+    for i in range(1, len(parts), 2):
+        if parts[i] != r"\*" or i + 1 >= len(parts):
+            raise ValueError("unsupported page field switch")
+        switch = parts[i + 1]
+        if switch.upper() in {"MERGEFORMAT", "CHARFORMAT"}:
+            continue
+        if switch not in {"Arabic", "ROMAN", "roman", "ALPHABETIC", "alphabetic"}:
+            raise ValueError("unsupported page field format")
+        number_format = switch
+    return PageField("", kind=parts[0].upper(), number_format=number_format, **formatting)
+
+
+def _story_runs(paragraph):
+    code = None
+    cached = False
+    for node in paragraph._p.iter():
+        if node.tag == qn("w:fldSimple"):
+            if (code is not None or next(node.iterancestors(qn("w:fldSimple")), None) is not None
+                    or node.find(".//" + qn("w:fldChar")) is not None):
+                raise ValueError("nested page field")
+            run = next(node.iter(qn("w:r")), None)
+            yield _page_field(node.get(qn("w:instr"), ""),
+                              _typography(paragraph, Run(run, paragraph) if run is not None else None))
+        if node.tag != qn("w:r") or next(node.iterancestors(qn("w:fldSimple")), None) is not None:
+            continue
+        fmt = _typography(paragraph, Run(node, paragraph))
+        for item in node:
+            if item.tag == qn("w:fldChar"):
+                kind = item.get(qn("w:fldCharType"))
+                if kind == "begin" and code is None:
+                    code, cached = [], False
+                elif kind == "separate" and code is not None and not cached:
+                    cached = True
+                elif kind == "end" and code is not None:
+                    yield _page_field("".join(code), fmt)
+                    code = None
+                else:
+                    raise ValueError("nested or malformed page field")
+            elif item.tag == qn("w:instrText"):
+                if code is None or cached:
+                    raise ValueError("malformed page field instruction")
+                code.append(item.text or "")
+            elif code is None:
+                if item.tag == qn("w:t"):
+                    yield HybridRun(item.text or "", **fmt)
+                elif item.tag in (qn("w:tab"), qn("w:br"), qn("w:cr")):
+                    yield HybridRun("\t" if item.tag == qn("w:tab") else "\v", **fmt)
+    if code is not None:
+        raise ValueError("unterminated page field")
+
+
+def _page_stories(document):
+    if len(document.sections) != 1:
+        if any(s._sectPr.xpath("./w:headerReference|./w:footerReference|./w:pgNumType")
+               for s in document.sections):
+            raise ValueError("multi-section headers, footers and page numbering are unsupported")
+        return None
+    section = document.sections[0]
+    first = section.different_first_page_header_footer
+    even = document.settings.odd_and_even_pages_header_footer
+    items = []
+    for variant, prefix, enabled in (("default", "", True), ("first", "first_page_", first),
+                                     ("even", "even_page_", even)):
+        if not enabled:
+            continue
+        for location in ("header", "footer"):
+            story = getattr(section, prefix + location)
+            if story.is_linked_to_previous:
+                continue
+            root = story._element
+            if any(root.find(".//" + qn("w:" + tag)) is not None
+                   for tag in ("tbl", "drawing", "pict", "object", "altChunk", "txbxContent")):
+                raise ValueError(f"unsupported picture, table or object in {variant} {location}")
+            paragraphs = []
+            for element in root.iter(qn("w:p")):
+                paragraph = Paragraph(element, story)
+                paragraphs.append(replace(_paragraph(paragraph), runs=tuple(_story_runs(paragraph)),
+                                          style_name=None))
+            if any(p.runs for p in paragraphs):
+                items.append(PageStory(location, variant, tuple(paragraphs)))
+    numbering = section._sectPr.find(qn("w:pgNumType"))
+    if not items and numbering is None:
+        return None
+    style, start = "decimal", None
+    if numbering is not None:
+        style = numbering.get(qn("w:fmt"), "decimal")
+        if style not in {"decimal", "upperRoman", "lowerRoman", "upperLetter", "lowerLetter"}:
+            raise ValueError("unsupported section page number format")
+        if numbering.get(qn("w:start")) is not None:
+            start = int(numbering.get(qn("w:start")))
+            if not 0 <= start <= 32767:
+                raise ValueError("invalid first page number")
+    return PageStories(tuple(items), first, even, _measurement_to_points(section.header_distance),
+                       _measurement_to_points(section.footer_distance), start, style)
 
 
 def _styles(style):

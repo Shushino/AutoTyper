@@ -91,12 +91,17 @@ class HybridRunner:
             self._status("[OK] Active Word document is editable")
             self._status("[OK] Caret is in the main document body")
             # A picture or table may precede the first typed segment.
-            if plan.blocks:
+            if plan.blocks or plan.stories:
                 try:
                     self._run_focus_handoff()
                     self._focus.ensure_word_foreground()
                     self._adapter.confirm_destination(context)
+                    if plan.stories:
+                        self._status("[Hybrid mode] Preparing headers, footers and page numbering...")
+                        self._adapter.prepare_page_stories(context, plan.stories)
                 except (FocusError, HybridWordError, HybridRunError, OSError) as exc:
+                    if plan.stories:
+                        raise HybridRunError(self._failure_message("headers and footers", exc)) from exc
                     raise HybridRunError(f"Hybrid stopped before editing the document. {exc}") from exc
             self._status("[Hybrid mode] Building document structure...")
             if plan.layout and plan.blocks:

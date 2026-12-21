@@ -129,12 +129,43 @@ class PageLayout:
 
 
 @dataclass(frozen=True, slots=True)
+class PageField(HybridRun):
+    """A native PAGE, NUMPAGES or SECTIONPAGES field, never cached text."""
+    kind: str = "PAGE"
+    number_format: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PageStory:
+    location: str
+    variant: str
+    paragraphs: tuple[HybridParagraph, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PageStories:
+    items: tuple[PageStory, ...]
+    first_page: bool
+    even_pages: bool
+    header_distance: float | None
+    footer_distance: float | None
+    start: int | None
+    numbering: str
+
+    @property
+    def field_count(self):
+        return sum(isinstance(run, PageField) for story in self.items
+                   for paragraph in story.paragraphs for run in paragraph.runs)
+
+
+@dataclass(frozen=True, slots=True)
 class HybridDocumentPlan:
     source_path: Path
     blocks: tuple[HybridBlock, ...]
     unsupported: tuple[HybridUnsupported, ...] = ()
     warnings: tuple[HybridUnsupported, ...] = ()
     layout: PageLayout | None = None
+    stories: PageStories | None = None
 
     @property
     def page_break_count(self) -> int:

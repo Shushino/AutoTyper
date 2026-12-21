@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from .hybrid_corrections import DelayedCorrection
-from .hybrid_model import HybridCell, HybridInlineImage, HybridParagraph, HybridRun, HybridTable
+from .hybrid_model import HybridCell, HybridInlineImage, HybridParagraph, HybridRun, HybridTable, PageField
 from .word import WordPreflightError, _load_active_object, _selection_is_in_table
 
 
@@ -454,6 +454,69 @@ class HybridWordAdapter:
         except Exception as exc:
             raise HybridWordError(f"Could not read Word AutoCorrect option {name} before Hybrid mutation.") from exc
 
+    def prepare_page_stories(self, context, stories):
+        """Use story ranges only. Never move the keyboard into a header or footer."""
+        doc = context.document
+        try:
+            if (doc.Path or doc.Content.End != 1 or doc.Sections.Count != 1
+                    or context.initial_start or doc.Shapes.Count):
+                raise HybridWordError("Headers and footers require a new blank, unsaved Word document.")
+            section = doc.Sections.Item(1)
+            for collection in (section.Headers, section.Footers):
+                for index in (1, 2, 3):
+                    target = collection.Item(index)
+                    if target.Exists and (target.Range.Text != "\r" or target.Range.Fields.Count
+                                          or target.Shapes.Count or target.Range.InlineShapes.Count):
+                        raise HybridWordError("The destination already contains a header or footer.")
+            setup = section.PageSetup
+            setup.DifferentFirstPageHeaderFooter = stories.first_page
+            setup.OddAndEvenPagesHeaderFooter = stories.even_pages
+            if stories.header_distance is not None:
+                setup.HeaderDistance = stories.header_distance
+            if stories.footer_distance is not None:
+                setup.FooterDistance = stories.footer_distance
+            if stories.start is not None or stories.numbering != "decimal":
+                numbers = section.Footers.Item(1).PageNumbers
+                numbers.NumberStyle = {"decimal": 0, "upperRoman": 1, "lowerRoman": 2,
+                                       "upperLetter": 3, "lowerLetter": 4}[stories.numbering]
+                if stories.start is not None:
+                    numbers.RestartNumberingAtSection = True
+                    numbers.StartingNumber = stories.start
+            for story in stories.items:
+                collection = section.Headers if story.location == "header" else section.Footers
+                target = collection.Item({"default": 1, "first": 2, "even": 3}[story.variant])
+                self._write_story(target, story)
+            self.confirm_destination(context)
+        except HybridWordError:
+            raise
+        except Exception as exc:
+            raise HybridWordError(f"Could not prepare headers and footers: {exc}") from exc
+
+    def _write_story(self, target, story):
+        if target.Range.Text != "\r" or target.Range.Fields.Count:
+            raise HybridWordError("Refusing to replace an existing header or footer.")
+        for index, paragraph in enumerate(story.paragraphs):
+            if index:
+                target.Range.InsertParagraphAfter()
+            current = target.Range.Paragraphs.Last.Range
+            current.Style = -32 if story.location == "header" else -33  # wdStyleHeader / Footer
+            self._apply_paragraph(current, paragraph)
+            if paragraph.mark:
+                self._apply_font(current.Font, paragraph.mark)
+            for item in paragraph.runs:
+                point = target.Range.Duplicate
+                point.SetRange(point.End - 1, point.End - 1)
+                if isinstance(item, PageField):
+                    kind = {"PAGE": 33, "NUMPAGES": 26, "SECTIONPAGES": 66}[item.kind]
+                    switch = "\\* " + item.number_format if item.number_format else ""
+                    field = point.Fields.Add(point, kind, switch, True)
+                    self._apply_font(field.Code.Font, item)
+                    self._apply_font(field.Result.Font, item)
+                else:
+                    point.InsertAfter(item.text)
+                    self._apply_font(point.Font, item)
+        target.Range.Fields.Update()
+
     def apply_page_layout(self, context, layout) -> bool:
         doc = context.document
         try:
@@ -493,7 +556,9 @@ class HybridWordAdapter:
 
     def prepare_run(self, context: HybridWordContext, run: HybridRun) -> None:
         selection = self._selection(context)
-        font = selection.Font
+        self._apply_font(selection.Font, run)
+
+    def _apply_font(self, font, run: HybridRun) -> None:
         font.Bold = run.bold
         font.Italic = run.italic
         font.Underline = run.underline

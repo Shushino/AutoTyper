@@ -47,6 +47,13 @@ possibility. Reopen both Word and AutoType normally before retrying.
   effective formatting without installing custom styles in the destination;
 - page dimensions and margins from a single section when the destination is
   new, empty and unsaved. Existing documents retain their own page setup;
+- single-section headers and footers with formatted text, tabs, first-page
+  and odd/even variants, header/footer distances, and native Word fields
+  (`PAGE`, `NUMPAGES`, `SECTIONPAGES`). Hybrid reads the field instructions,
+  discards cached results and lets Word calculate numbers for the output.
+  Decimal, Roman and alphabetic section numbering and explicit starting
+  numbers are supported. Use a fresh blank, unsaved Word document for these
+  files. Hybrid refuses to overwrite existing header or footer content;
 - native heading-based tables of contents, generated after typing from the
   destination's headings. Use a blank document to avoid including unrelated
   existing headings. Word recalculates pages and links for the destination.
@@ -75,8 +82,9 @@ possibility. Reopen both Word and AutoType normally before retrying.
 
 ## What it does not support
 
-Hybrid rejects a source before modifying Word when it finds non-empty
-headers/footers, nested or merged tables, multi-paragraph table
+Hybrid rejects a source before modifying Word when it finds unsupported fields,
+graphics or tables inside headers and footers, multi-section headers or
+numbering, nested or merged tables, multi-paragraph table
 cells, nested numbering levels, or paragraph numbering it cannot resolve.
 Aligned or tightly wrapped floating images, anchored pictures inside tables,
 externally linked, malformed, and otherwise unsupported pictures

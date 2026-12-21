@@ -458,6 +458,10 @@ def _render_hybrid_dry_run(plan, *, converted_legacy_doc: bool = False) -> str:
             f"Inline images: {plan.image_count}",
             f"Floating images: {plan.floating_count}",
             f"Page breaks: {plan.page_break_count}",
+            "Headers and footers: " + (", ".join(f"{s.variant} {s.location}" for s in plan.stories.items)
+                                       if plan.stories and plan.stories.items else "none"),
+            f"Page fields: {plan.stories.field_count if plan.stories else 0}",
+            f"Different first page: {bool(plan.stories and plan.stories.first_page)}",
             f"Tables of contents: {plan.toc_count}",
             f"Lists: {plan.list_count}",
             f"Tables: {plan.table_count}",
