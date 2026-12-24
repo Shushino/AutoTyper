@@ -538,6 +538,11 @@ class HybridWordAdapter:
         selection = self._selection(context)
         self._apply_paragraph(selection, paragraph)
         self._apply_list_context(context, selection, paragraph.list_spec)
+        # Applying a Word list template can add a tab stop to the first item's indent.
+        if paragraph.list_spec and paragraph.left_indent is not None:
+            selection.ParagraphFormat.LeftIndent = paragraph.left_indent
+            if paragraph.first_line_indent is not None:
+                selection.ParagraphFormat.FirstLineIndent = paragraph.first_line_indent
         if paragraph.mark is not None:
             self.prepare_run(context, paragraph.mark)
 
@@ -565,6 +570,10 @@ class HybridWordAdapter:
         try:
             if run.font_name is not None:
                 font.Name = run.font_name
+            if run.kerning is not None:
+                font.Kerning = run.kerning
+            if run.ligatures is not None:
+                font.Ligatures = run.ligatures
             if run.font_size is not None:
                 font_size = float(run.font_size)
                 if not math.isfinite(font_size) or font_size <= 0:
@@ -1075,9 +1084,16 @@ class HybridWordAdapter:
                     )
             insertion_range = self._table_insertion_range(context)
             created = context.document.Tables.Add(insertion_range, rows, columns)
+            if table.fixed_width:
+                created.AllowAutoFit = False
             for index, width in enumerate(table.column_widths, start=1):
                 if width is not None:
                     created.Columns.Item(index).Width = float(width)
+            if table.alignment is not None:
+                created.Rows.Alignment = int(table.alignment)
+            for index, keep in enumerate(table.keep_rows, start=1):
+                if keep:
+                    created.Rows.Item(index).AllowBreakAcrossPages = False
             self._apply_table_grid(created)
             return created
         except HybridWordError:
@@ -1090,7 +1106,10 @@ class HybridWordAdapter:
         if len(cell.paragraphs) != 1:
             raise HybridWordError("Hybrid mode supports one paragraph per table cell only.")
         try:
-            target = table.Cell(row, column).Range.Duplicate
+            destination = table.Cell(row, column)
+            if cell.vertical_alignment is not None:
+                destination.VerticalAlignment = int(cell.vertical_alignment)
+            target = destination.Range.Duplicate
             target.End = target.End - 1  # Exclude Word's end-of-cell marker.
             target.Collapse(self._WD_COLLAPSE_END)
             target.Select()

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 from docx import Document
 from docx.enum.text import WD_BREAK
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
 from docx.enum.style import WD_STYLE_TYPE
 from docx.shared import Pt, RGBColor
 from docx.oxml import OxmlElement
@@ -40,6 +41,48 @@ def test_style_chain_applies_properties_independently(tmp_path):
     first, second = parsed.runs
     assert first.font_name == "Times New Roman" and first.font_size == 11 and first.bold
     assert second.font_size == 13 and second.font_color == 0x010203 and not second.bold
+
+
+def test_word_character_spacing_respects_explicit_zero_and_run_override(tmp_path):
+    doc = Document()
+    p = doc.add_paragraph("plain")
+    override = p.add_run("override")
+    for props, kern, ligatures in [
+        (p.style.element.get_or_add_rPr(), "0", "none"),
+        (override._r.get_or_add_rPr(), "3", "standardContextual"),
+    ]:
+        for prefix, name, value in [("w", "kern", kern), ("w14", "ligatures", ligatures)]:
+            node = OxmlElement(f"{prefix}:{name}")
+            node.set(qn(f"{prefix}:val"), value)
+            props.append(node)
+    path = tmp_path / "spacing.docx"
+    doc.save(path)
+    first, second = load_hybrid_plan(path).blocks[0].runs
+    font = SimpleNamespace()
+    adapter = HybridWordAdapter()
+    adapter._apply_font(font, second)
+    assert (font.Kerning, font.Ligatures) == (1.5, 3)
+    adapter._apply_font(font, first)
+    assert (font.Kerning, font.Ligatures) == (0, 0)
+
+
+def test_table_geometry_and_row_breaks(tmp_path):
+    doc = Document()
+    table = doc.add_table(2, 2)
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    table.cell(0, 0).vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+    for row, value in zip(table.rows, ["1", "0"]):
+        node = OxmlElement("w:cantSplit")
+        node.set(qn("w:val"), value)
+        row._tr.get_or_add_trPr().append(node)
+    path = tmp_path / "table.docx"
+    doc.save(path)
+    parsed = load_hybrid_plan(path).blocks[0]
+    assert parsed.fixed_width and parsed.alignment == 1
+    assert parsed.keep_rows == (True, False)
+    assert parsed.rows[0][0].vertical_alignment == 1
+    assert parsed.rows[1][0].vertical_alignment is None
 
 
 def test_page_setup_preserves_existing_document():

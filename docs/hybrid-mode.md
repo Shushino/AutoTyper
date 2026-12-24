@@ -59,7 +59,9 @@ possibility. Reopen both Word and AutoType normally before retrying.
   existing headings. Word recalculates pages and links for the destination.
   Cached entries and custom TOC layouts are not copied;
 - direct run-level bold, italic, underline, font name, point size, explicit RGB
-  colour, superscript, subscript, and strikethrough;
+  colour, superscript, subscript, and strikethrough. Hybrid also reads
+  kerning thresholds and common ligature settings from runs and styles,
+  including explicit settings that turn these features off.
 - single-level native bullet and numbered lists, with logical list isolation:
   direct Word numbering (`numPr`/`numId`) is recognised alongside classic
   `List Bullet`/`List Number` styles; every numbered `numPr` paragraph is
@@ -67,7 +69,8 @@ possibility. Reopen both Word and AutoType normally before retrying.
   continuation is never relied upon), so a `numId` group keeps its logical
   numbering across interruptions; style-based groups restart at 1;
 - rectangular, unmerged tables with one paragraph per cell, supported source
-  widths, and deterministic visible borders;
+  widths, fixed layout, table alignment, cell vertical alignment, rows
+  marked to stay on one page, and visible borders;
 - internal inline pictures in paragraphs and supported table cells, in source
   order and with their OOXML display dimensions;
 - floating body pictures with numeric horizontal and vertical offsets. Horizontal

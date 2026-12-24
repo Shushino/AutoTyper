@@ -21,6 +21,8 @@ class HybridRun:
     superscript: bool = False
     subscript: bool = False
     strikethrough: bool = False
+    kerning: float | None = None
+    ligatures: int | None = None
 
     def __post_init__(self) -> None:
         if self.superscript and self.subscript:
@@ -101,12 +103,16 @@ class HybridParagraph:
 @dataclass(frozen=True, slots=True)
 class HybridCell:
     paragraphs: tuple[HybridParagraph, ...]
+    vertical_alignment: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class HybridTable:
     rows: tuple[tuple[HybridCell, ...], ...]
     column_widths: tuple[float | None, ...] = ()
+    alignment: int | None = None
+    fixed_width: bool = False
+    keep_rows: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

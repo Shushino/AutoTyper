@@ -394,13 +394,26 @@ def _first(sources, name):
     return None
 
 
+def _font_setting(sources, tag, attr):
+    for source in sources:
+        node = source._element.find(f"{qn('w:rPr')}/{qn(tag)}")
+        if node is not None:
+            return node.get(qn(attr))
+    return None
+
+
 def _typography(paragraph, run=None):
     sources = list(_styles(paragraph.style))
     if run is not None:
         sources = [run, *_styles(run.style), *sources]
     fonts = [source.font for source in sources]
+    kern = _font_setting(sources, "w:kern", "w:val")
+    ligatures = _font_setting(sources, "w14:ligatures", "w14:val")
     color = next((_font_color_to_rgb(s) for s in sources if s.font.color.type is not None), None)
     return dict(
+        kerning=int(kern) / 2 if kern and kern.isdigit() else None,
+        ligatures={"none": 0, "standard": 1, "contextual": 2, "standardContextual": 3,
+                   "all": 15}.get(ligatures),
         bold=bool(_first(fonts, "bold")), italic=bool(_first(fonts, "italic")),
         underline=bool(_first(fonts, "underline")),
         font_name=_first(fonts, "name"), font_size=_font_size_to_points(_first(fonts, "size")),
@@ -638,9 +651,11 @@ def _table(
                 findings.append(HybridUnsupported("multi-paragraph cell", "only one paragraph per table cell is supported"))
             if any(isinstance(item, HybridPageBreak) for p in paragraphs for item in p.runs):
                 findings.append(HybridUnsupported("page break", "manual page breaks inside cells are unsupported"))
-            current.append(HybridCell(paragraphs))
+            current.append(HybridCell(paragraphs, cell.vertical_alignment))
         rows.append(tuple(current))
     if findings:
         return None, findings
     widths = tuple(_measurement_to_points(cell.width) for cell in table.rows[0].cells) if table.rows else ()
-    return HybridTable(tuple(rows), widths), findings
+    keep_rows = tuple(bool(row._tr.xpath("./w:trPr/w:cantSplit[not(@w:val='0' or @w:val='false' or @w:val='off')]"))
+                      for row in table.rows)
+    return HybridTable(tuple(rows), widths, table.alignment, not table.autofit, keep_rows), findings
