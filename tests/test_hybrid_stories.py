@@ -58,6 +58,23 @@ def test_content_control_page_number_ignores_cached_result(tmp_path):
     assert len(p.runs) == 1 and p.runs[0].kind == "PAGE" and not p.runs[0].text
 
 
+def test_footer_mark_inherits_theme_font_independently_of_number(tmp_path):
+    doc = Document()
+    footer = doc.sections[0].footer
+    p = footer.paragraphs[0]
+    add_simple_field(p, "PAGE")
+    p._p.find(".//" + qn("w:r")).get_or_add_rPr().get_or_add_rFonts().set(qn("w:ascii"), "Arial")
+    footer.add_paragraph()
+    fonts = doc.styles["Normal"].element.get_or_add_rPr().get_or_add_rFonts()
+    fonts.set(qn("w:asciiTheme"), "minorHAnsi")
+    path = tmp_path / "theme.docx"
+    doc.save(path)
+    story, = load_hybrid_plan(path).stories.items
+    field, trailing = story.paragraphs
+    assert field.runs[0].font_name == "Arial"
+    assert field.mark.font_name == trailing.mark.font_name == "Cambria"
+
+
 def test_variants_text_fields_and_start_number(tmp_path):
     doc = Document()
     section = doc.sections[0]

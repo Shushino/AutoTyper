@@ -10,7 +10,7 @@ import time
 import os
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -126,6 +126,7 @@ class HybridWordContext:
     number_gallery_level: object | None = None
     number_gallery_start_original: int | None = None
     initial_start: int = 0
+    layout_spans: list[tuple[int, int, HybridRun]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -453,6 +454,38 @@ class HybridWordAdapter:
             return None
         except Exception as exc:
             raise HybridWordError(f"Could not read Word AutoCorrect option {name} before Hybrid mutation.") from exc
+
+    def finish_layout(self, context):
+        """Keep equal-looking runs distinct without copying source revision history."""
+        if not context.layout_spans:
+            return
+        self.revalidate(context)
+        doc = context.document
+        styles = {}
+        try:
+            for start, end, run in context.layout_spans:
+                target = doc.Range(start, end)
+                # Formatting is optional if Word has transformed or moved the text.
+                if target.Text != run.text:
+                    continue
+                if run.layout_span not in styles:
+                    name = f"AutoTyper Span {run.layout_span}"
+                    try:
+                        doc.Styles.Item(name)
+                    except Exception:
+                        style = doc.Styles.Add(name, 2)  # wdStyleTypeCharacter
+                        style.QuickStyle = False
+                        style.UnhideWhenUsed = False
+                        styles[run.layout_span] = style
+                    else:
+                        # Never reuse or redefine a user's style.
+                        styles[run.layout_span] = None
+                style = styles[run.layout_span]
+                if style is not None:
+                    target.Style = style
+                    self._apply_font(target.Font, run)
+        except Exception as exc:
+            raise HybridWordError(f"Could not finish character formatting: {exc}") from exc
 
     def prepare_page_stories(self, context, stories):
         """Use story ranges only. Never move the keyboard into a header or footer."""

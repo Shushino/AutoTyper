@@ -13,6 +13,7 @@ from pathlib import Path
 
 from docx import Document
 from docx.enum.dml import MSO_COLOR_TYPE
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
 from docx.shared import Length
 from docx.table import Table
@@ -333,6 +334,41 @@ def _story_runs(paragraph):
         raise ValueError("unterminated page field")
 
 
+def _story_mark(paragraph, document, theme):
+    """A blank line below a page field contributes its own font metrics."""
+    mark = _paragraph_mark(paragraph)
+    if mark.font_name or not theme:
+        return mark
+    sources = list(_styles(paragraph.style))
+    for props in [paragraph._p.find(f"{qn('w:pPr')}/{qn('w:rPr')}"),
+                  *(s.element.find(qn("w:rPr")) for s in sources),
+                  document.styles.element.find(f"{qn('w:docDefaults')}/{qn('w:rPrDefault')}/{qn('w:rPr')}")]:
+        fonts = props.find(qn("w:rFonts")) if props is not None else None
+        if fonts is None:
+            continue
+        key = fonts.get(qn("w:asciiTheme"))
+        if key or fonts.get(qn("w:ascii")):
+            return replace(mark, font_name=theme.get(key) or fonts.get(qn("w:ascii")))
+    return mark
+
+
+def _theme_fonts(document):
+    for rel in document.part.rels.values():
+        if rel.reltype == RT.THEME and not rel.is_external:
+            try:
+                root = ET.fromstring(rel.target_part.blob)
+            except ET.ParseError:
+                return {}
+            result = {}
+            for family in ("major", "minor"):
+                latin = root.find(f".//{qn('a:fontScheme')}/{qn('a:' + family + 'Font')}/{qn('a:latin')}")
+                if latin is not None and latin.get("typeface"):
+                    for suffix in ("Ascii", "HAnsi"):
+                        result[family + suffix] = latin.get("typeface")
+            return result
+    return {}
+
+
 def _page_stories(document):
     if len(document.sections) != 1:
         if any(s._sectPr.xpath("./w:headerReference|./w:footerReference|./w:pgNumType")
@@ -340,6 +376,7 @@ def _page_stories(document):
             raise ValueError("multi-section headers, footers and page numbering are unsupported")
         return None
     section = document.sections[0]
+    theme = _theme_fonts(document)
     first = section.different_first_page_header_footer
     even = document.settings.odd_and_even_pages_header_footer
     items = []
@@ -359,7 +396,7 @@ def _page_stories(document):
             for element in root.iter(qn("w:p")):
                 paragraph = Paragraph(element, story)
                 paragraphs.append(replace(_paragraph(paragraph), runs=tuple(_story_runs(paragraph)),
-                                          style_name=None))
+                                          mark=_story_mark(paragraph, document, theme), style_name=None))
             if any(p.runs for p in paragraphs):
                 items.append(PageStory(location, variant, tuple(paragraphs)))
     numbering = section._sectPr.find(qn("w:pgNumType"))
@@ -481,13 +518,28 @@ def _paragraph(
     def setting(name):
         return _first(formats, name)
     runs: list[HybridRun | HybridInlineImage | HybridPageBreak] = []
+    # Word shapes adjacent segments separately at editing boundaries. Keep
+    # only the transitions, never the source document's editing identifiers.
+    previous = None
+    span = 0
     for child in paragraph._p.iterchildren():
         if child.tag != qn("w:r"):
             if child.tag == qn("w:hyperlink"):
                 for run_element in child.iterchildren(qn("w:r")):
                     _append_run_items(paragraph, run_element, runs, image_catalog, warnings)
             continue
+        revision = child.get(qn("w:rsidR"))
+        if revision != previous:
+            span = (span % 2 + 1) if revision else 0
+            previous = revision
+        start = len(runs)
         _append_run_items(paragraph, child, runs, image_catalog, warnings)
+        if span:
+            for i in range(start, len(runs)):
+                if isinstance(runs[i], HybridRun):
+                    runs[i] = replace(runs[i], layout_span=span)
+    if span and all(isinstance(r, HybridRun) and r.layout_span == span for r in runs):
+        runs = [replace(r, layout_span=0) for r in runs]
     if not runs and list_spec is not None:
         # An empty numbered/bulleted paragraph must not become a visible empty
         # bullet in the destination document.

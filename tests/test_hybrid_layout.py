@@ -85,6 +85,50 @@ def test_table_geometry_and_row_breaks(tmp_path):
     assert parsed.rows[1][0].vertical_alignment is None
 
 
+def test_adjacent_edit_groups_preserve_only_layout_boundaries(tmp_path):
+    doc = Document()
+    p = doc.add_paragraph("One")
+    for text, value in [(" two", "000000AB"), (" three", "000000AB"), (" four", "000000CD")]:
+        p.add_run(text)._r.set(qn("w:rsidR"), value)
+    p.add_run(" five")
+    doc.add_paragraph().add_run("alone")._r.set(qn("w:rsidR"), "000000AB")
+    path = tmp_path / "groups.docx"
+    doc.save(path)
+    first, second = load_hybrid_plan(path).blocks
+    assert [r.layout_span for r in first.runs] == [0, 1, 1, 2, 0]
+    assert "".join(r.text for r in first.runs) == p.text
+    assert "000000AB" not in repr(first)
+    assert second.runs[0].layout_span == 0
+
+
+def test_finish_layout_checks_text_and_preserves_existing_styles(monkeypatch):
+    adapter = HybridWordAdapter()
+    monkeypatch.setattr(adapter, "revalidate", lambda context: None)
+    ranges = [SimpleNamespace(Text=value, Font=SimpleNamespace(), Style=None)
+              for value in ["changed", "two", "three", "four"]]
+    created = []
+
+    def lookup(name):
+        if name.endswith("2"):
+            return object()
+        raise KeyError(name)
+
+    def create(name, kind):
+        assert kind == 2
+        created.append(SimpleNamespace())
+        return created[-1]
+
+    styles = SimpleNamespace(Item=lookup, Add=create)
+    doc = SimpleNamespace(Styles=styles, Range=lambda start, end: ranges[start])
+    spans = [(i, i + len(text), HybridRun(text, bold=True, layout_span=group))
+             for i, (text, group) in enumerate([("one", 1), ("two", 1), ("three", 1), ("four", 2)])]
+    adapter.finish_layout(SimpleNamespace(document=doc, layout_spans=spans))
+    assert len(created) == 1
+    assert ranges[0].Style is ranges[3].Style is None
+    assert ranges[1].Style is ranges[2].Style is created[0]
+    assert ranges[1].Font.Bold and not created[0].QuickStyle
+
+
 def test_page_setup_preserves_existing_document():
     doc = SimpleNamespace(Content=SimpleNamespace(End=20))
     assert not HybridWordAdapter().apply_page_layout(SimpleNamespace(document=doc), None)

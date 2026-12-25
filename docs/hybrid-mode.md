@@ -61,7 +61,12 @@ possibility. Reopen both Word and AutoType normally before retrying.
 - direct run-level bold, italic, underline, font name, point size, explicit RGB
   colour, superscript, subscript, and strikethrough. Hybrid also reads
   kerning thresholds and common ligature settings from runs and styles,
-  including explicit settings that turn these features off.
+  including explicit settings that turn these features off. To reduce
+  changes in justified text when Word merges adjacent runs, Hybrid can
+  apply two neutral character styles (`AutoTyper Span 1` and
+  `AutoTyper Span 2`) to matching typed ranges before generating the
+  contents. Source editing identifiers are never copied. Existing styles
+  with these names are left alone.
 - single-level native bullet and numbered lists, with logical list isolation:
   direct Word numbering (`numPr`/`numId`) is recognised alongside classic
   `List Bullet`/`List Number` styles; every numbered `numPr` paragraph is

@@ -148,6 +148,12 @@ class HybridRunner:
                             self._adapter.move_after_table(context, table)
                 except (HybridWordError, FocusError, HybridRunError, OSError) as exc:
                     raise HybridRunError(self._failure_message(last, exc)) from exc
+            if getattr(context, "layout_spans", None):
+                try:
+                    self._focus.ensure_word_foreground()
+                    self._adapter.finish_layout(context)
+                except (HybridWordError, FocusError) as exc:
+                    raise HybridRunError(self._failure_message("character formatting", exc)) from exc
             if contents:
                 try:
                     self._focus.ensure_word_foreground()
@@ -240,6 +246,8 @@ class HybridRunner:
             if result.state == RunState.STOPPED:
                 raise HybridRunError("Hybrid typing was stopped by the emergency stop control.")
             executor.flush()
+            if run.layout_span and lease is not None:
+                context.layout_spans.append((lease.run_start, lease.logical_caret, run))
             completed += 1
         return completed
 

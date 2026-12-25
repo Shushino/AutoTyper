@@ -23,6 +23,7 @@ class HybridRun:
     strikethrough: bool = False
     kerning: float | None = None
     ligatures: int | None = None
+    layout_span: int = 0
 
     def __post_init__(self) -> None:
         if self.superscript and self.subscript:
