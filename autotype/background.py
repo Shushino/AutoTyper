@@ -1,4 +1,4 @@
-"""Focus-independent Hybrid playback into private WordprocessingML parts."""
+"""Focus-independent Hybrid playback into private Office XML parts."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from io import BytesIO
 import json
 import os
 import random
-import re
 import tempfile
 import sys
 import time
@@ -15,7 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from zipfile import ZipFile, BadZipFile
 
-from docx.oxml.ns import qn
+from .office import adapter_for
 from lxml import etree as ET
 
 from .actions import KeyPress, Pause, TypeText
@@ -23,13 +22,6 @@ from .hybrid_corrections import (DelayedCorrection, HybridCorrectionStep, LocalC
                                  build_hybrid_run_plan)
 from .hybrid_runner import _segment_seed
 from .hybrid_timing import Personality, Rhythm, render_run_plan
-
-
-STORY = re.compile(r"word/(document|header\d*|footer\d*|footnotes|endnotes)\.xml")
-STRICT = "{http://purl.oclc.org/ooxml/wordprocessingml/main}"
-MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
-TEXT = {qn("w:t"), qn("m:t"), STRICT + "t", "{http://purl.oclc.org/ooxml/officeDocument/math}t"}
-PARAGRAPHS = {qn("w:p"), STRICT + "p"}
 
 
 @dataclass(frozen=True)
@@ -104,32 +96,6 @@ def _xml(root):
     return ET.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
 
 
-def _story_runs(root):
-    # Word stores alternative representations of the same drawing. Keep
-    # inactive branches intact but count and play only one representation.
-    ignored = set()
-    for group in root.iter(MC + "AlternateContent"):
-        chosen = next((branch for branch in group.iterchildren(MC + "Choice")
-                       if any(n.tag in TEXT and n.text for n in branch.iter())), None)
-        if chosen is None:
-            chosen = group.find(MC + "Fallback")
-        ignored.update(child for child in group if child is not chosen)
-
-    runs, last = [], {}
-    for node in root.iter():
-        if node.tag not in TEXT or not node.text:
-            continue
-        parents = list(node.iterancestors())
-        if ignored.intersection(parents):
-            continue
-        paragraph = next((p for p in parents if p.tag in PARAGRAPHS), None)
-        if paragraph is not None:
-            runs.append((node, paragraph))
-            last[paragraph] = node
-    for node, paragraph in runs:
-        yield node, node is last[paragraph]
-
-
 def _convert_doc(source):
     """Convert a private snapshot in a separate, hidden Word instance."""
     import shutil
@@ -173,28 +139,47 @@ class Package:
     def __init__(self, source):
         self.source = Path(source).resolve()
         legacy = self.source.suffix.lower() == ".doc"
-        if not legacy and self.source.suffix.lower() != ".docx":
-            raise ValueError("Background playback requires a DOCX or DOC file")
+        self.adapter = adapter_for(self.source)
         with self.source.open("rb") as handle:
             self.digest = hashlib.file_digest(handle, "sha256").hexdigest()
         self.parts = {}
         self.runs = []
+        self.targets = {}
+        self.contexts = {}
+        self.shared_text = {}
         self._archive = BytesIO(_convert_doc(self.source)) if legacy else self.source
         with ZipFile(self._archive) as archive:
-            names = archive.namelist()
-            if "word/document.xml" not in names or len(names) != len(set(names)):
+            names = dict.fromkeys(archive.namelist())
+            if self.adapter.main not in names or len(names) != len(archive.infolist()):
                 raise ValueError("Missing main document or duplicate package entries")
             if any(n.lower().endswith("vbaproject.bin") or n.startswith("_xmlsignatures/") for n in names):
                 raise ValueError("Signed and macro-enabled packages are unsupported")
-            for name in sorted(filter(STORY.fullmatch, names), key=lambda n: n != "word/document.xml"):
-                root = _parse(archive.read(name))
-                self.parts[name] = root
-                for node, boundary in _story_runs(root):
-                    self.runs.append((node, node.text, boundary))
-                    node.text = None
+
+            def read(name, *, editable=True):
+                if name not in names:
+                    raise ValueError(f"Missing Office part: {name}")
+                if not editable:
+                    return _parse(archive.read(name))
+                if name not in self.parts:
+                    self.parts[name] = _parse(archive.read(name))
+                return self.parts[name]
+
+            self.adapter.collect(self, names, read)
         self.total = sum(len(text) for _, text, _ in self.runs)
-        if not any(n.tag in {qn("w:body"), STRICT + "body"} for n in self.parts["word/document.xml"]):
-            raise ValueError("Missing Word body")
+
+    def add_segment(self, nodes, boundary, context):
+        key = nodes[0]
+        if key in self.targets:
+            # Shared text can appear at multiple locations. Each occurrence
+            # plays, but all occurrences refer to the same original XML.
+            self.runs.append((key, self.shared_text[key], boundary))
+            return
+        self.runs.append((key, "".join(n.text for n in nodes), boundary))
+        self.targets[key] = [(n, len(n.text)) for n in nodes]
+        self.contexts[key] = context
+        self.shared_text[key] = self.runs[-1][1]
+        for n in nodes:
+            n.text = None
 
     def preview(self, limit=1500):
         lines = []
@@ -217,15 +202,15 @@ class Package:
                 if a != b:
                     raise ValueError(f"Verification failed for {name}")
 
-    def save(self, output):
+    def save(self, output, *, before_publish=None):
         output = Path(output).resolve()
-        if output.suffix.lower() != ".docx" or output.exists():
-            raise ValueError("Choose a new .docx output path")
+        if output.suffix.lower() != self.adapter.extension or output.exists():
+            raise ValueError(f"Choose a new {self.adapter.extension} output path")
         with self.source.open("rb") as source:
             if hashlib.file_digest(source, "sha256").hexdigest() != self.digest:
                 raise ValueError("Source changed during playback")
         with tempfile.TemporaryDirectory(dir=output.parent) as folder:
-            candidate = Path(folder) / "result.docx"
+            candidate = Path(folder) / ("result" + self.adapter.extension)
             with ZipFile(self._archive) as original, ZipFile(candidate, "w") as dest:
                 for entry in original.infolist():
                     name = entry.filename
@@ -233,9 +218,10 @@ class Package:
                     dest.writestr(entry, data)
             self.verify(candidate)
             # Atomically publish without replacing an existing file.
-            _publish(candidate, output)
+            _publish(candidate, output, before_publish)
 
-    def play(self, options, *, wait=time.sleep, update=None, checkpoint=None, resume=False, dry=False):
+    def play(self, options, *, wait=time.sleep, update=None, checkpoint=None, resume=False, dry=False,
+             restoring=None):
         # Rebuild the verified prefix without sleeps or keyboard input. This
         # also restores vocabulary and fatigue without unpickling any state.
         if resume and checkpoint is None:
@@ -253,20 +239,28 @@ class Package:
                 typo_rate=options.typo_rate, seed=_segment_seed(options.seed, "package", index),
                 recognition_words=options.personality.recognition_words if options.personality else 4)
             actions = render_run_plan(plan, options.profile, options.speed,
-                _segment_seed(options.seed, "package:timing", index), rhythm=rhythm, boundary=boundary)
+                _segment_seed(options.seed, "package:timing", index), rhythm=rhythm, boundary=boundary,
+                context=self.contexts[node])
+            if index <= skip and restoring:
+                restoring(index, skip)
             buf = Buffer()
             for action in actions:
                 if isinstance(action, Pause):
                     result.seconds += action.seconds
                     if wait and index > skip:
                         wait(action.seconds)
-                else:
+                elif index > skip:
                     buf.apply(action)
                     if update and index > skip:
                         update(result, buf.text, self.total)
+            if index <= skip:
+                buf.text, buf.caret = text, len(text)
             if buf.text != text or buf.caret != len(text) or buf.selected is not None:
                 raise ValueError(f"Text verification failed at segment {index}")
-            node.text = buf.text
+            offset = 0
+            for target, length in self.targets[node]:
+                target.text = buf.text[offset:offset + length]
+                offset += length
             result.local += sum(isinstance(e, LocalCorrection) for e in plan.events)
             result.delayed += sum(isinstance(e, DelayedCorrection) for e in plan.events)
             result.characters += len(text)
@@ -280,9 +274,11 @@ class Package:
         return result
 
 
-def _publish(candidate, output):
+def _publish(candidate, output, before_publish=None):
     # A transient file lock may clear. An existing destination is never replaced.
     for attempt in range(4):
+        if before_publish:
+            before_publish()
         try:
             if os.name == "nt":
                 os.rename(candidate, output)
@@ -305,7 +301,7 @@ class Checkpoint:
 
     @staticmethod
     def identity(package, options):
-        return dict(version=1, source=package.digest, options=asdict(options))
+        return dict(version=2, source=package.digest, options=asdict(options))
 
     def create(self, package, options):
         self.state = dict(self.identity(package, options), completed=0, prefix="")
@@ -338,15 +334,17 @@ class Checkpoint:
 
 def run_background(args, settings):
     if not args.file or (not args.dry_run and not args.output):
-        raise SystemExit("Use --file source.docx and a new --output result.docx")
+        raise SystemExit("Use --file with a supported Office file and a new --output path")
     seed = args.seed if args.seed is not None else (42 if args.checkpoint else random.randrange(2**32))
     options = Options(settings.profile, settings.speed, settings.typo_rate, seed, args.personality)
     stage = "load"
     try:
         package = Package(args.file)
-        if not args.dry_run and (args.output.exists() or args.output.suffix.lower() != ".docx"):
-            raise ValueError("Choose a new .docx output path")
-        print(f"Background DOCX | {len(package.parts)} stories | {package.total} characters | seed {seed}")
+        if args.output and (args.output.exists() or args.output.suffix.lower() != package.adapter.extension
+                            or not args.output.parent.is_dir()):
+            raise ValueError(f"Choose a new {package.adapter.extension} output path")
+        fmt = package.adapter.extension[1:].upper()
+        print(f"Background {fmt} | {len(package.parts)} parts | {package.total} characters | seed {seed}")
         checkpoint = Checkpoint(args.checkpoint) if args.checkpoint else None
         started = last = time.monotonic()
         initial = None
@@ -372,7 +370,7 @@ def run_background(args, settings):
         stage = "verification and save"
         if args.dry_run:
             with tempfile.TemporaryDirectory() as folder:
-                package.save(Path(folder) / "check.docx")
+                package.save(Path(folder) / ("check" + package.adapter.extension))
         else:
             package.save(args.output)
             print(f"Saved {args.output}")

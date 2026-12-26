@@ -36,6 +36,7 @@ def test_worker_controls_and_resume(tmp_path):
     assert dest.with_suffix(".atstate").is_file()
     worker(events, Control(), path, dest, options, False, True)
     assert [p.text for p in Document(dest).paragraphs] == ["Hello", "there"]
+    assert not dest.with_suffix(".atstate").exists()
 
 
 def test_worker_dry_creates_nothing(tmp_path):
@@ -47,3 +48,52 @@ def test_worker_dry_creates_nothing(tmp_path):
     worker(events, Control(), path, tmp_path / "copy.docx", Options(), True, False)
     assert list(tmp_path.iterdir()) == [path]
     assert list(events.queue)[-1][1] == "Dry run verified"
+
+
+def test_preflight_and_stop_during_verification(tmp_path, monkeypatch):
+    from autotype.background import Package
+    src, dest = tmp_path / "in.docx", tmp_path / "out.docx"
+    Document().save(src)
+    events, control = queue.Queue(), Control()
+    worker(events, control, src, src, Options(), True, False)
+    assert events.get()[0] == "error"
+    monkeypatch.setattr(Package, "verify", lambda self, path: control.stopped.set())
+    worker(events, control, src, dest, Options(), False, False)
+    assert list(events.queue)[-1][1] == "Stopped"
+    assert not dest.exists() and dest.with_suffix(".atstate").exists()
+
+
+def test_studio_queue_roundtrip(tmp_path, monkeypatch):
+    import tkinter as tk
+    import pytest
+    from autotype.gui import Studio
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display unavailable")
+    root.withdraw()
+    try:
+        studio = Studio(root)
+        paths = [tmp_path / f"{i}.docx" for i in range(2)]
+        for src in paths:
+            doc = Document()
+            doc.add_paragraph("Hi")
+            doc.save(src)
+        studio.select_files(paths)
+        studio.values["Speed (WPM)"].set("1000")
+        studio.values["Break chance (%)"].set("0")
+        studio.review.set(False)
+        for dry in (True, False):
+            studio.start(dry)
+            limit = time.monotonic() + 10
+            while studio.control and time.monotonic() < limit:
+                root.update()
+                time.sleep(.01)
+            assert not studio.control
+            assert len(list(tmp_path.glob("*_typed.docx"))) == (0 if dry else 2)
+        assert len(studio.history) == 4
+        assert not list(tmp_path.glob("*.atstate"))
+    finally:
+        root.destroy()

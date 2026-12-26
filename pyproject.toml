@@ -12,6 +12,7 @@ dependencies = ["python-docx", "pywin32>=306; sys_platform == 'win32'"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+compare = ["Pillow"]
 
 [project.scripts]
 autotype = "autotype.cli:main"

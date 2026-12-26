@@ -88,3 +88,22 @@ def test_legacy_snapshot_and_source_guard(tmp_path, monkeypatch):
     source.write_bytes(b"changed")
     with pytest.raises(ValueError, match="Source changed"):
         job.save(tmp_path / "second.docx")
+
+
+def test_formatting_does_not_change_timing_or_cross_breaks(tmp_path):
+    results = []
+    for index, chunks in enumerate([["Version 3.14"], ["Ver", "sion 3.", "14"]]):
+        doc = Document()
+        p = doc.add_heading("", 1)
+        for part in chunks:
+            p.add_run(part).bold = part == "14"
+        p.add_run().add_break()
+        p.add_run("Next")
+        path = tmp_path / f"{index}.docx"
+        doc.save(path)
+        job = Package(path)
+        assert [r[1] for r in job.runs] == ["Version 3.14", "Next"]
+        assert set(job.contexts.values()) == {"heading"}
+        results.append(job.play(Options(personality=Personality()), wait=None))
+        job.save(tmp_path / f"{index}-out.docx")
+    assert results[0] == results[1]

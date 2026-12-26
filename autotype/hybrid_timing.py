@@ -20,9 +20,10 @@ class Personality:
     break_chance: float = 0.012
     recognition_words: int = 7
     early_fix: float = 0.65
+    review_chance: float = 0.04
 
     def __post_init__(self):
-        if not all(0 <= x <= 1 for x in (self.fatigue, self.break_chance, self.early_fix)):
+        if not all(0 <= x <= 1 for x in (self.fatigue, self.break_chance, self.early_fix, self.review_chance)):
             raise ValueError("Fatigue, break chance and early fix must be between 0 and 1")
         if not 1 <= self.recognition_words <= 20:
             raise ValueError("Recognition distance must be between 1 and 20 words")
@@ -46,7 +47,7 @@ class Rhythm:
 
 
 def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | None, *,
-                    boundary=False, rhythm: Rhythm | None = None) -> list[object]:
+                    boundary=False, rhythm: Rhythm | None = None, context=None) -> list[object]:
     """Render one owned run, keeping timing randomness independent of typo selection."""
     rng = random.Random(seed)
     style = get_profile(profile)
@@ -60,8 +61,14 @@ def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | N
     def type_text(text: str, following: str = "") -> None:
         nonlocal pace
         factor = rhythm.factor(text) if rhythm else 1
+        if rhythm and context:
+            factor *= {"heading": 1.14, "table": 1.10, "reference": 1.18,
+                       "equation": 1.4, "url": 1.25}.get(context, 1)
+            factor *= 1 + 0.15 * max(0, 1 - rhythm.characters / 200)
         if rhythm and text.isalpha() and rng.random() < rhythm.personality.break_chance:
             actions.append(Pause(rng.uniform(1.2, 4.8)))
+            if context:
+                rhythm.characters = max(0, rhythm.characters - 80)
         if text.isalpha():
             # Nearby words share a tempo, with modest bursts and hesitations.
             pace = clamp(1 + 0.55 * (pace - 1) + rng.gauss(0, style.jitter_stddev), 0.65, 1.55)
@@ -121,4 +128,7 @@ def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | N
             raise TypeError(f"Unknown Hybrid plan event: {type(event)!r}")
     if boundary and actions:
         actions.append(Pause(style.newline_pause * rng.uniform(0.65, 1.35)))
+        if context and rhythm and rng.random() < rhythm.personality.review_chance:
+            actions.append(Pause(rng.uniform(3, 12)))
+            rhythm.characters = max(0, rhythm.characters - 250)
     return actions

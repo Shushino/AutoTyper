@@ -7,13 +7,38 @@ The installed shortcut command `autotype-studio` becomes available after
 
 ## Type while using another app
 
-1. Choose a DOCX (including Strict) or a trusted legacy DOC. Studio suggests a new file ending in `_typed.docx`.
+Studio accepts Word DOCX (including Strict), trusted legacy DOC, PowerPoint PPTX
+and Excel XLSX. Background playback takes place in memory. Opening an Office
+window is unnecessary except for the hidden legacy Word conversion.
+
+**PowerPoint M1** follows presentation order. It replays ordinary DrawingML
+text in shapes and tables, then speaker notes, keeping formatting runs intact.
+Fields, masters, layouts, transitions, embedded charts and media are preserved
+as package content. It does not click through slides or execute animations.
+
+**Excel M1** follows workbook sheet order and stored row and cell order.
+It replays shared strings at each use, inline rich text and literal numbers or
+dates in their stored representation. Formula expressions and cached results,
+boolean and error cells, charts, images and styles are preserved. Studio does
+not calculate formulas, interpret number formats or refresh linked data.
+Excel may recalculate when the file is opened.
+
+Neither M1 adapter supports legacy PPT/XLS or macro-enabled inputs. Use the
+same extension for output as input except for DOC, which becomes DOCX.
+Foreground Word and keyboard modes do not use these adapters.
+
+1. Browse for one or several supported files. Studio suggests a new name ending
+   in `_typed` beside each source. For legacy DOC the output is DOCX.
+   **Jobs** lists the queue and session history. The destination field edits
+   the first job. Later jobs use their suggested names.
 2. Choose a profile and click **Dry run**. This runs the actions without
    sleeping, checks a temporary output against the original and displays a
    text excerpt. It leaves the destination and recovery file untouched.
 3. Click **Start typing**. Switch apps whenever you like. Studio shows the
    text in progress. Use Pause, Resume or Stop inside the window.
-4. Wait for **Saved and verified**. Open the new file in Word to see the layout.
+4. Wait for **Saved and verified**. **Open copy** and **Folder** use the
+   most recent successful live result. Stopping or encountering an error halts
+   the queue. Resume an interrupted file individually.
 
 Studio never uses the desktop keyboard. DOCX playback runs independently of Word.
 For DOC, even a dry run needs desktop Word installed. Studio opens a temporary
@@ -32,7 +57,12 @@ first 6,000 typed characters, chance of a 1.2–4.8 second thinking break,
 chance of noticing a local typo early and maximum recognition distance in
 words. Repetition, technical words, numbers and arithmetic symbols affect
 timing. A fixed seed makes a plan repeatable in the same mode. Background
-and foreground engines may segment the document differently.
+and foreground engines may segment the document differently. Studio joins
+formatting fragments within a paragraph for timing and restores each original
+text node when saving. Objects, fields and breaks separate typing regions.
+Studio starts slightly slower, varies timing for headings, references, tables,
+URLs and equations and recovers some speed after breaks. **Review pauses**
+adds a 4% chance of a 3–12 second pause at a paragraph boundary.
 
 Net WPM measures five characters per word. Planned pauses exclude processing,
 filesystem time and manual pauses. ETA uses measured progress. Saved GUI
@@ -46,8 +76,10 @@ settings and seed. Select **Resume checkpoint**. The engine verifies the
 source and settings, rebuilds the completed prefix without delays, checks
 its digest and starts at the first unfinished segment. A partial segment
 starts over. A checkpoint contains settings and hashes, not document text.
-After a successful run the checkpoint remains available. Use a different
-new name for a new job. Existing documents are never replaced.
+Studio removes its checkpoint after successful publication. Explicit CLI
+checkpoints remain available. Version 1 checkpoints predate the new segment
+boundaries and require the earlier release to resume. Existing documents
+are never replaced. Stop is honored until the final atomic publication.
 
 Background mode types Word and equation text nodes in the main document,
 headers, footers, footnotes and endnotes into an in-memory package. It
@@ -81,3 +113,13 @@ Optional advanced flags are `--fatigue 0.2 --break-chance 0.012 --early-fix
 Background CLI runs can write a new JSON failure report with
 `--error-report .\failure.json`. Reports may contain local paths. For
 background CLI jobs use Ctrl+C to stop. Recovery requires a checkpoint.
+
+## Optional visual verification
+
+Export both files to PDF with the same Office application and print settings.
+Install Pillow with `python -m pip install -e ".[compare]"` and put Poppler's
+`pdftoppm` on PATH. Run `python -m autotype.compare original.pdf copy.pdf`.
+The command compares all pages at 120 DPI by default. Use `--dpi 300` for
+fine image differences. Exit code 0 means the rendered pixels match, 1 means
+some differ, and 2 means the comparison could not complete. Matching pixels
+at one resolution cannot establish identical geometry or formula behaviour.
