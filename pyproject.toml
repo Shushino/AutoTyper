@@ -16,6 +16,9 @@ dev = ["pytest"]
 [project.scripts]
 autotype = "autotype.cli:main"
 
+[project.gui-scripts]
+autotype-studio = "autotype.gui:main"
+
 [tool.setuptools]
 packages = ["autotype", "autotype.behaviour"]
 

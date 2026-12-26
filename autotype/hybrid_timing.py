@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from os.path import commonprefix
 
 from .actions import KeyPress, Pause, TypeText
@@ -14,7 +14,39 @@ from .hybrid_corrections import (
 )
 
 
-def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | None, *, boundary=False) -> list[object]:
+@dataclass(frozen=True)
+class Personality:
+    fatigue: float = 0.20
+    break_chance: float = 0.012
+    recognition_words: int = 7
+    early_fix: float = 0.65
+
+    def __post_init__(self):
+        if not all(0 <= x <= 1 for x in (self.fatigue, self.break_chance, self.early_fix)):
+            raise ValueError("Fatigue, break chance and early fix must be between 0 and 1")
+        if not 1 <= self.recognition_words <= 20:
+            raise ValueError("Recognition distance must be between 1 and 20 words")
+
+
+@dataclass
+class Rhythm:
+    personality: Personality
+    characters: int = 0
+    vocabulary: set[str] = field(default_factory=set)
+
+    def factor(self, text):
+        fatigue = 1 + self.personality.fatigue * min(1, self.characters / 6000)
+        self.characters += len(text)
+        if text.isalpha():
+            word = text.casefold()
+            familiar = word in self.vocabulary or word in {"the", "and", "for", "to", "of", "in", "a"}
+            self.vocabulary.add(word)
+            return fatigue * (0.90 if familiar else 1 + min(0.35, max(0, len(word) - 5) * 0.05))
+        return fatigue * (1.25 if any(c.isdigit() or c in "=+*/^%" for c in text) else 1)
+
+
+def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | None, *,
+                    boundary=False, rhythm: Rhythm | None = None) -> list[object]:
     """Render one owned run, keeping timing randomness independent of typo selection."""
     rng = random.Random(seed)
     style = get_profile(profile)
@@ -27,13 +59,16 @@ def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | N
 
     def type_text(text: str, following: str = "") -> None:
         nonlocal pace
+        factor = rhythm.factor(text) if rhythm else 1
+        if rhythm and text.isalpha() and rng.random() < rhythm.personality.break_chance:
+            actions.append(Pause(rng.uniform(1.2, 4.8)))
         if text.isalpha():
             # Nearby words share a tempo, with modest bursts and hesitations.
             pace = clamp(1 + 0.55 * (pace - 1) + rng.gauss(0, style.jitter_stddev), 0.65, 1.55)
         for i, char in enumerate(text):
             next_char = text[i + 1:i + 2] or following
-            delay = clamp(baseline * rng.gauss(pace, style.jitter_stddev),
-                          style.min_character_delay, ceiling)
+            delay = clamp(baseline * factor * rng.gauss(pace, style.jitter_stddev),
+                          style.min_character_delay, ceiling * max(1, factor))
             if char == " ":
                 delay += sample_word_boundary_delay(rng, style)
             elif char in ".?!,;:":
@@ -57,10 +92,13 @@ def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | N
         elif isinstance(event, Pause):
             actions.append(event)
         elif isinstance(event, LocalCorrection):
-            type_text(event.wrong_text)
             shared = len(commonprefix((event.wrong_text, event.correct_text)))
+            wrong = event.wrong_text
+            if rhythm and rng.random() < rhythm.personality.early_fix:
+                wrong = wrong[:shared + 1]
+            type_text(wrong)
             actions.append(Pause(rng.uniform(style.thinking_pause_min, style.thinking_pause_max)))
-            for _ in event.wrong_text[shared:]:
+            for _ in wrong[shared:]:
                 actions.extend((KeyPress("BACKSPACE"), Pause(rng.uniform(0.045, 0.105))))
             type_text(event.correct_text[shared:])
         elif isinstance(event, DelayedCorrection):

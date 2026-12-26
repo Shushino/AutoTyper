@@ -68,6 +68,7 @@ def build_hybrid_run_plan(
     profile: str,
     typo_rate: float,
     seed: int | None,
+    recognition_words: int = 4,
 ) -> HybridRunPlan:
     """Plan deterministic local and delayed fixes without emitting navigation.
 
@@ -98,7 +99,7 @@ def build_hybrid_run_plan(
             events.append(TypeSegment(chunk))
             rendered_offset += len(chunk)
         elif _may_delay(word_number, len(word_indices), selected, rng):
-            delay = rng.randint(1, min(4, len(word_indices) - word_number - 1))
+            delay = rng.randint(1, min(recognition_words, len(word_indices) - word_number - 1))
             wrong_start = rendered_offset
             events.append(TypeSegment(mutation.mutated_word))
             rendered_offset += len(mutation.mutated_word)

@@ -6,12 +6,13 @@ from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 import sys
+import time
 from tempfile import TemporaryDirectory
 from typing import Callable
 import zlib
 
 from .actions import KeyPress, Pause
-from .hybrid_timing import render_run_plan
+from .hybrid_timing import Personality, Rhythm, render_run_plan
 from .config import TypingConfig
 from .config import DEFAULT_PAUSE_KEY, DEFAULT_STOP_KEY
 from .controller import RunController, RunResult, RunState
@@ -49,6 +50,8 @@ class HybridRunner:
         profile: str,
         seed: int | None,
         typo_rate: float = 0.0,
+        personality: Personality | None = None,
+        progress: bool = False,
         pause_key: str = DEFAULT_PAUSE_KEY,
         stop_key: str = DEFAULT_STOP_KEY,
         hotkey_monitor_factory=WindowsSuppressingHotkeyMonitor,
@@ -62,6 +65,9 @@ class HybridRunner:
         self._profile = profile
         self._seed = seed
         self._typo_rate = typo_rate
+        self._personality = personality
+        self._rhythm = None
+        self._progress = progress
         self._pause_key = pause_key
         self._stop_key = stop_key
         self._hotkey_monitor_factory = hotkey_monitor_factory
@@ -69,6 +75,11 @@ class HybridRunner:
         self._status = status
 
     def run(self, plan: HybridDocumentPlan) -> HybridRunResult:
+        self._rhythm = Rhythm(self._personality) if self._personality else None
+        self._typed = 0
+        if self._progress:
+            self._total = sum(len(r.text) for _, p in _iter_plan_paragraphs(plan)
+                              for r in _split_line_breaks(p.runs) if getattr(r, "text", ""))
         try:
             plan.require_supported()
         except ValueError as exc:
@@ -111,6 +122,7 @@ class HybridRunner:
                 if not applied:
                     self._status("[Hybrid mode] Existing destination layout retained.")
             completed = 0
+            self._started = time.monotonic()
             last: str | None = None
             blocks = plan.blocks
             contents = []
@@ -217,6 +229,7 @@ class HybridRunner:
                 profile=self._profile,
                 typo_rate=self._typo_rate,
                 seed=_segment_seed(self._seed, target, run_index),
+                recognition_words=self._personality.recognition_words if self._personality else 4,
             )
             actions = self._render_run_plan(plan, run, target, run_index,
                                             boundary=_ends_line(items, run_index))
@@ -250,6 +263,12 @@ class HybridRunner:
             if result.state == RunState.STOPPED:
                 raise HybridRunError("Hybrid typing was stopped by the emergency stop control.")
             executor.flush()
+            if self._progress:
+                self._typed += len(run.text)
+                elapsed = max(0.001, time.monotonic() - self._started)
+                rate = self._typed / elapsed
+                self._status(f"[Hybrid] {self._typed/self._total:.1%} | {rate*12:.1f} net WPM | "
+                             f"ETA {(self._total-self._typed)/rate:.0f}s")
             if run.layout_span and lease is not None:
                 context.layout_spans.append((lease.run_start, lease.logical_caret, run))
             completed += 1
@@ -257,7 +276,8 @@ class HybridRunner:
 
     def _render_run_plan(self, plan, run, target: str, run_index: int, *, boundary=False) -> list[object]:
         return render_run_plan(plan, self._profile, self._config.words_per_minute,
-                               _segment_seed(self._seed, f"{target}:timing", run_index), boundary=boundary)
+                               _segment_seed(self._seed, f"{target}:timing", run_index), boundary=boundary,
+                               rhythm=self._rhythm)
 
     def _run_focus_handoff(self) -> None:
         countdown = self._config.countdown_seconds
@@ -379,9 +399,10 @@ def _iter_plan_paragraphs(plan: HybridDocumentPlan):
                         yield f"table {index}, cell {r},{c}", paragraph
 
 
-def preview_timing(plan, *, profile, wpm, typo_rate, seed):
+def preview_timing(plan, *, profile, wpm, typo_rate, seed, personality=None):
     """Sum the same seeded pauses as live typing without loading an executor."""
     seconds = 0.0
+    rhythm = Rhythm(personality) if personality else None
     local = delayed = 0
     for target, paragraph in _iter_plan_paragraphs(plan):
         items = tuple(_split_line_breaks(paragraph.runs))
@@ -391,9 +412,10 @@ def preview_timing(plan, *, profile, wpm, typo_rate, seed):
             segment = build_hybrid_run_plan(
                 run.text, run_id=f"{target}, run {index}", profile=profile,
                 typo_rate=typo_rate, seed=_segment_seed(seed, target, index),
+                recognition_words=personality.recognition_words if personality else 4,
             )
             actions = render_run_plan(segment, profile, wpm, _segment_seed(seed, f"{target}:timing", index),
-                                      boundary=_ends_line(items, index))
+                                      boundary=_ends_line(items, index), rhythm=rhythm)
             seconds += sum(a.seconds for a in actions if isinstance(a, Pause))
             local += sum(isinstance(e, LocalCorrection) for e in segment.events)
             delayed += sum(isinstance(e, DelayedCorrection) for e in segment.events)

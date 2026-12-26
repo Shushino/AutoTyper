@@ -1,0 +1,327 @@
+"""Focus-independent Hybrid playback into private WordprocessingML parts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import tempfile
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from zipfile import ZipFile, BadZipFile
+
+from docx.oxml.ns import qn
+from lxml import etree as ET
+
+from .actions import KeyPress, Pause, TypeText
+from .hybrid_corrections import (DelayedCorrection, HybridCorrectionStep, LocalCorrection,
+                                 build_hybrid_run_plan)
+from .hybrid_runner import _segment_seed
+from .hybrid_timing import Personality, Rhythm, render_run_plan
+
+
+STORY = re.compile(r"word/(document|header\d*|footer\d*|footnotes|endnotes)\.xml")
+TEXT = {qn("w:t"), qn("m:t")}
+
+
+@dataclass(frozen=True)
+class Options:
+    profile: str = "natural"
+    speed: float = 55
+    typo_rate: float = 0
+    seed: int = 42
+    personality: Personality | None = None
+
+    def __post_init__(self):
+        if not 0 < self.speed < float("inf") or not 0 <= self.typo_rate <= .1:
+            raise ValueError("Use positive WPM and a typo rate from 0 to 0.10")
+
+
+@dataclass
+class Result:
+    characters: int = 0
+    seconds: float = 0
+    local: int = 0
+    delayed: int = 0
+    completed: int = 0
+
+
+class Buffer:
+    """Local editing range. No OS input, clipboard or active window access."""
+
+    def __init__(self):
+        self.text = ""
+        self.caret = 0
+        self.selected = None
+
+    def apply(self, action):
+        if isinstance(action, TypeText):
+            self.text = self.text[:self.caret] + action.text + self.text[self.caret:]
+            self.caret += len(action.text)
+        elif isinstance(action, KeyPress):
+            if action.key != "BACKSPACE" or not self.caret:
+                raise ValueError("Invalid local correction")
+            self.text = self.text[:self.caret-1] + self.text[self.caret:]
+            self.caret -= 1
+        elif isinstance(action, HybridCorrectionStep):
+            fix = action.correction
+            start, end = fix.target_start, fix.target_end
+            if action.phase == "select":
+                if self.text[start:end] != fix.expected_wrong_text:
+                    raise ValueError("Correction target changed")
+                self.selected = fix
+            elif action.phase == "delete":
+                if self.selected != fix:
+                    raise ValueError("Missing selection")
+                self.text = self.text[:start] + self.text[end:]
+                self.caret, self.selected = start, None
+            elif action.phase == "restore":
+                self.caret = fix.return_offset + len(fix.correct_text) - len(fix.expected_wrong_text)
+                if self.caret != len(self.text):
+                    raise ValueError("Correction did not restore the typing position")
+            elif action.phase != "prepare":
+                raise ValueError("Unexpected correction phase")
+        else:
+            raise TypeError("Unexpected background action")
+
+
+def _parse(data):
+    root = ET.fromstring(data, ET.XMLParser(resolve_entities=False, no_network=True))
+    if root.getroottree().docinfo.doctype:
+        raise ValueError("DTD declarations are unsupported in Word parts")
+    return root
+
+
+def _xml(root):
+    return ET.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+
+
+class Package:
+    """Keep the source layout and clear only text that will be typed."""
+
+    def __init__(self, source):
+        self.source = Path(source).resolve()
+        if self.source.suffix.lower() != ".docx":
+            raise ValueError("Background playback requires a DOCX file")
+        with self.source.open("rb") as handle:
+            self.digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        self.parts = {}
+        self.runs = []
+        with ZipFile(self.source) as archive:
+            names = archive.namelist()
+            if "word/document.xml" not in names or len(names) != len(set(names)):
+                raise ValueError("Missing main document or duplicate package entries")
+            if any(n.lower().endswith("vbaproject.bin") or n.startswith("_xmlsignatures/") for n in names):
+                raise ValueError("Signed and macro-enabled packages are unsupported")
+            for name in sorted(filter(STORY.fullmatch, names), key=lambda n: n != "word/document.xml"):
+                root = _parse(archive.read(name))
+                self.parts[name] = root
+                for paragraph in root.iter(qn("w:p")):
+                    nodes = [node for node in paragraph.iter() if node.tag in TEXT and node.text
+                             and next(node.iterancestors(qn("w:p"))) is paragraph]
+                    for node in nodes:
+                        self.runs.append((node, node.text, node is nodes[-1]))
+                        node.text = None
+        self.total = sum(len(text) for _, text, _ in self.runs)
+        if not self.parts["word/document.xml"].findall(qn("w:body")):
+            raise ValueError("Missing Word body")
+
+    def preview(self, limit=1500):
+        lines = []
+        size = 0
+        for _, text, boundary in self.runs:
+            lines.append(text + ("\n" if boundary else ""))
+            size += len(lines[-1])
+            if size >= limit:
+                break
+        return "".join(lines)[:limit]
+
+    def verify(self, path):
+        with ZipFile(self.source) as original, ZipFile(path) as output:
+            if original.namelist() != output.namelist():
+                raise ValueError("Package inventory mismatch")
+            for name in original.namelist():
+                a, b = original.read(name), output.read(name)
+                if name in self.parts:
+                    a, b = _xml(_parse(a)), _xml(_parse(b))
+                if a != b:
+                    raise ValueError(f"Verification failed for {name}")
+
+    def save(self, output):
+        output = Path(output).resolve()
+        if output.suffix.lower() != ".docx" or output.exists():
+            raise ValueError("Choose a new .docx output path")
+        with self.source.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != self.digest:
+                raise ValueError("Source changed during playback")
+        with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+            candidate = Path(folder) / "result.docx"
+            with ZipFile(self.source) as original, ZipFile(candidate, "w") as dest:
+                for entry in original.infolist():
+                    name = entry.filename
+                    data = _xml(self.parts[name]) if name in self.parts else original.read(entry)
+                    dest.writestr(entry, data)
+            self.verify(candidate)
+            # Atomically publish without replacing an existing file.
+            _publish(candidate, output)
+
+    def play(self, options, *, wait=time.sleep, update=None, checkpoint=None, resume=False, dry=False):
+        # Rebuild the verified prefix without sleeps or keyboard input. This
+        # also restores vocabulary and fatigue without unpickling any state.
+        if resume and checkpoint is None:
+            raise ValueError("Resume requires a checkpoint")
+        if dry:
+            wait = None
+        skip = checkpoint.load(self, options) if resume else 0
+        if checkpoint and not resume and not dry:
+            checkpoint.create(self, options)
+        prefix = hashlib.sha256()
+        result = Result()
+        rhythm = Rhythm(options.personality) if options.personality else None
+        for index, (node, text, boundary) in enumerate(self.runs, 1):
+            plan = build_hybrid_run_plan(text, run_id=str(index), profile=options.profile,
+                typo_rate=options.typo_rate, seed=_segment_seed(options.seed, "package", index),
+                recognition_words=options.personality.recognition_words if options.personality else 4)
+            actions = render_run_plan(plan, options.profile, options.speed,
+                _segment_seed(options.seed, "package:timing", index), rhythm=rhythm, boundary=boundary)
+            buf = Buffer()
+            for action in actions:
+                if isinstance(action, Pause):
+                    result.seconds += action.seconds
+                    if wait and index > skip:
+                        wait(action.seconds)
+                else:
+                    buf.apply(action)
+                    if update and index > skip:
+                        update(result, buf.text, self.total)
+            if buf.text != text or buf.caret != len(text) or buf.selected is not None:
+                raise ValueError(f"Text verification failed at segment {index}")
+            node.text = buf.text
+            result.local += sum(isinstance(e, LocalCorrection) for e in plan.events)
+            result.delayed += sum(isinstance(e, DelayedCorrection) for e in plan.events)
+            result.characters += len(text)
+            result.completed = index
+            if checkpoint:
+                prefix.update(buf.text.encode("utf-8") + b"\0")
+                if index == skip and checkpoint.state.get("prefix") != prefix.hexdigest():
+                    raise ValueError("Checkpoint prefix did not verify")
+                if index > skip and not dry:
+                    checkpoint.commit(result, prefix.hexdigest())
+        return result
+
+
+def _publish(candidate, output):
+    # A transient file lock may clear. An existing destination is never replaced.
+    for attempt in range(4):
+        try:
+            if os.name == "nt":
+                os.rename(candidate, output)
+            else:
+                os.link(candidate, output)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.15 * (attempt + 1))
+
+
+class Checkpoint:
+    """Atomic, text-free autosave at completed text-node boundaries."""
+
+    def __init__(self, path):
+        self.path = Path(path).resolve()
+        if self.path.suffix.lower() != ".atstate":
+            raise ValueError("Checkpoint files must end in .atstate")
+
+    @staticmethod
+    def identity(package, options):
+        return dict(version=1, source=package.digest, options=asdict(options))
+
+    def create(self, package, options):
+        self.state = dict(self.identity(package, options), completed=0, prefix="")
+        self._write(new=True)
+
+    def load(self, package, options):
+        self.state = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(self.state, dict) or any(
+            self.state.get(k) != v for k, v in self.identity(package, options).items()
+        ):
+            raise ValueError("The source or typing settings changed since the checkpoint")
+        count = self.state.get("completed")
+        if type(count) is not int or not 0 <= count <= len(package.runs):
+            raise ValueError("Invalid checkpoint position")
+        return count
+
+    def _write(self, new=False):
+        with tempfile.TemporaryDirectory(dir=self.path.parent) as directory:
+            tmp = Path(directory) / "state"
+            tmp.write_text(json.dumps(self.state), encoding="utf-8")
+            if new:
+                _publish(tmp, self.path)
+            else:
+                os.replace(tmp, self.path)
+
+    def commit(self, result, digest):
+        self.state.update(completed=result.completed, prefix=digest)
+        self._write()
+
+
+def run_background(args, settings):
+    if not args.file or (not args.dry_run and not args.output):
+        raise SystemExit("Use --file source.docx and a new --output result.docx")
+    seed = args.seed if args.seed is not None else (42 if args.checkpoint else random.randrange(2**32))
+    options = Options(settings.profile, settings.speed, settings.typo_rate, seed, args.personality)
+    stage = "load"
+    try:
+        package = Package(args.file)
+        if not args.dry_run and (args.output.exists() or args.output.suffix.lower() != ".docx"):
+            raise ValueError("Choose a new .docx output path")
+        print(f"Background DOCX | {len(package.parts)} stories | {package.total} characters | seed {seed}")
+        checkpoint = Checkpoint(args.checkpoint) if args.checkpoint else None
+        started = last = time.monotonic()
+        initial = None
+
+        def progress(result, text, total):
+            nonlocal last, initial
+            if initial is None:
+                initial = result.characters
+            now = time.monotonic()
+            if now - last < 1:
+                return
+            last = now
+            done = result.characters + len(text)
+            rate = (done - initial) / (now - started)
+            if rate:
+                print(f"{done/max(total,1):.1%} | {rate*12:.1f} net WPM | ETA {(total-done)/rate:.0f}s", flush=True)
+
+        stage = "playback"
+        result = package.play(options, wait=None if args.dry_run else time.sleep,
+                              update=progress if settings.progress and not args.dry_run else None,
+                              checkpoint=checkpoint if args.resume or not args.dry_run else None,
+                              resume=args.resume, dry=args.dry_run)
+        stage = "verification and save"
+        if args.dry_run:
+            with tempfile.TemporaryDirectory() as folder:
+                package.save(Path(folder) / "check.docx")
+        else:
+            package.save(args.output)
+            print(f"Saved {args.output}")
+        print(f"Verified {result.completed} segments | {result.seconds:.1f}s planned pauses | "
+              f"{result.local} immediate, {result.delayed} delayed fixes")
+        return 0
+    except KeyboardInterrupt:
+        print("Stopped. Only completed segments are recoverable with a checkpoint.", file=sys.stderr)
+        return 130
+    except (OSError, BadZipFile, ValueError, ET.XMLSyntaxError) as exc:
+        if args.error_report:
+            try:
+                with args.error_report.open("x", encoding="utf-8") as stream:
+                    json.dump(dict(stage=stage, kind=type(exc).__name__, detail=str(exc), seed=seed),
+                              stream, indent=2)
+            except OSError as report_error:
+                print(f"Could not write error report: {report_error}", file=sys.stderr)
+        raise SystemExit(str(exc)) from exc

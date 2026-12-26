@@ -4,10 +4,14 @@ AutoType is a Windows-only Python project for controlled keyboard automation.
 
 ## Current Milestone
 
-M16 extends the experimental Hybrid target with direct `numPr` list numbering
-and numbered lists applied with a verified explicit start value, on top of the
-M15 bounded delayed correction, while preserving the original keyboard target
-and native Word target.
+M18–M21 add advanced typing behaviour, background DOCX reconstruction,
+checkpoint recovery and AutoTyper Studio. Launch from the project folder
+with `python -m autotype --gui`. See the [Studio guide](docs/studio.md).
+
+Use **Studio** when you need to work in another app during playback. It
+types into a private document model and shows text progress in its own
+window. Use **foreground Hybrid** when you want to see typing inside
+Microsoft Word. Keep Word focused during foreground runs.
 
 Action flow:
 

@@ -29,6 +29,7 @@ from .input import InputError, load_input_content, resolve_input_path
 from .hybrid_input import HybridInputError, load_hybrid_plan
 from .hybrid_source import prepare_hybrid_source
 from .hybrid_runner import HybridRunError, HybridRunner, preview_timing
+from .hybrid_timing import Personality
 from .hybrid_word import HybridSyncTrace, HybridWordAdapter
 from .focus import WordFocusGuard
 from .planner import build_actions_from_content
@@ -67,6 +68,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--countdown", type=float, default=argparse.SUPPRESS, help="Countdown before typing starts")
     parser.add_argument("--profile", choices=sorted(PROFILES), default=argparse.SUPPRESS, help="Human behaviour profile")
     parser.add_argument("--seed", type=int, help="Seed for deterministic timing variation")
+    parser.add_argument("--advanced", action="store_true", help="Enable session-aware Hybrid timing")
+    parser.add_argument("--background", action="store_true", help="Hybrid DOCX playback without desktop input")
+    parser.add_argument("--gui", action="store_true", help="Launch AutoTyper Studio for background DOCX playback")
+    parser.add_argument("--output", type=Path, help="New DOCX for background playback")
+    parser.add_argument("--checkpoint", type=Path, help="Autosave background progress to a new .atstate file")
+    parser.add_argument("--resume", action="store_true", help="Resume a verified --checkpoint")
+    parser.add_argument("--error-report", type=Path, help="Write a new JSON report if background playback fails")
+    parser.add_argument("--fatigue", type=float, help="Maximum fractional slowdown (0 to 1)")
+    parser.add_argument("--break-chance", type=float, help="Thinking break probability per word")
+    parser.add_argument("--recognition-words", type=int, help="Maximum delayed correction distance (1-20)")
+    parser.add_argument("--early-fix", type=float, help="Chance of noticing a typo mid-word")
     parser.add_argument("--typo-rate", type=_typo_rate, default=argparse.SUPPRESS, help="Typo rate between 0.0 and 0.10")
     parser.add_argument("--dry-run", action="store_true", help="Print planned actions instead of typing")
     progress_group = parser.add_mutually_exclusive_group()
@@ -260,6 +272,24 @@ def _warn_if_trace_path_exists(trace_path: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.gui:
+        from .gui import main as launch
+        launch()
+        return 0
+    if args.background and (args.target != "hybrid" or args.hybrid_sync_trace):
+        parser.error("--background requires --target hybrid without a Word sync trace")
+    if (args.output or args.error_report) and not args.background:
+        parser.error("--output and --error-report require --background")
+    if args.checkpoint and not args.background or args.resume and not args.checkpoint:
+        parser.error("Recovery requires --background and --checkpoint PATH.atstate")
+    overrides = {k: getattr(args, k) for k in ("fatigue", "break_chance", "recognition_words", "early_fix")
+                 if getattr(args, k) is not None}
+    if (args.advanced or overrides) and args.target != "hybrid":
+        parser.error("Advanced timing requires --target hybrid")
+    try:
+        args.personality = Personality(**overrides) if args.advanced or overrides else None
+    except ValueError as exc:
+        parser.error(str(exc))
     if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
         parser.error("--poll-interval must be finite and positive")
     if args.hybrid_sync_trace is not None and args.target != "hybrid":
@@ -290,6 +320,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.target == "word":
         return _run_word_target(args)
     if args.target == "hybrid":
+        if args.background:
+            from .background import run_background
+            return run_background(args, settings)
         return _run_hybrid_target(args, settings)
 
     content = read_input_content(args)
@@ -402,7 +435,7 @@ def _run_hybrid_target(args: argparse.Namespace, settings: AppSettings) -> int:
             if not plan.unsupported:
                 seconds, local, delayed = preview_timing(
                     plan, profile=settings.profile, wpm=settings.speed,
-                    typo_rate=settings.typo_rate, seed=args.seed,
+                    typo_rate=settings.typo_rate, seed=args.seed, personality=args.personality,
                 )
                 print(f"Profile: {settings.profile} | Requested speed: {settings.speed:g} WPM")
                 print(f"Planned pauses: {seconds:.1f}s (excludes countdown and Word processing)")
@@ -428,6 +461,8 @@ def _run_hybrid_plan(args: argparse.Namespace, settings: AppSettings, plan) -> i
     try:
         runner = HybridRunner(
             adapter=HybridWordAdapter(sync_trace=trace),
+            personality=getattr(args, "personality", None),
+            progress=settings.progress,
             focus_guard=WordFocusGuard(),
             executor=WindowsExecutor(),
             typing_config=TypingConfig(
