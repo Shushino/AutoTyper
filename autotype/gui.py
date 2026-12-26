@@ -73,6 +73,8 @@ def worker(events, control, source, output, options, dry, resume):
             speed = (done - initial) / max(0.001, now - control.start - control.idle)
             eta = max(0, total - done) / max(speed, 0.001)
             status = f"{done:,} / {total:,} characters"
+            if job.locations[position]:
+                status = job.locations[position] + "  ·  " + status
             if not dry:
                 elapsed = now - control.start - control.idle
                 status += (f"  ·  {12*speed:.1f} WPM  ·  {elapsed/60:.1f} min active"
@@ -133,7 +135,7 @@ class Studio:
         wrap.pack(fill="both", expand=True)
         wrap.columnconfigure(0, weight=1)
         ttk.Label(wrap, text="AutoTyper Studio", font=("Segoe UI Semibold", 21)).grid(sticky="w")
-        ttk.Label(wrap, text="BACKGROUND    /    Your keyboard stays free. Legacy DOC requires Microsoft Word.",
+        ttk.Label(wrap, text="BACKGROUND    /    Your keyboard stays free. Legacy files require desktop Office.",
                   foreground="#006b61").grid(sticky="w", pady=(0, 12))
         files = ttk.Frame(wrap)
         files.grid(sticky="ew")

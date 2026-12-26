@@ -10,7 +10,9 @@ with `python -m autotype --gui`. See the [Studio guide](docs/studio.md).
 
 M22–M25 add destination checks, improved recovery, context-aware pacing,
 multi-file jobs and shared Office playback. PowerPoint M1 and Excel M1 add
-background support for `.pptx` and `.xlsx`. Foreground Hybrid remains Word-only.
+background support for `.pptx` and `.xlsx`. M2–M6 add grouped slides, diagram
+and chart labels, formula-aware cells, table and validation support, legacy
+PPT/XLS conversion and application-specific timing. Foreground Hybrid remains Word-only.
 
 Use **Studio** when you need to work in another app during playback. It
 types into a private document model and shows text progress in its own

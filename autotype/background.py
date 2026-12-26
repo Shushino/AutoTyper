@@ -133,12 +133,30 @@ def _convert_doc(source):
         return converted.read_bytes()
 
 
+def navigation_delay(previous, current, context, seed):
+    """Seconds for slide review, tab changes, or moving to the next cell."""
+    rng = random.Random(seed)
+    if context == "formula":
+        delay = rng.uniform(.35, 1.1)
+    else:
+        delay = 0
+    if not previous or current == previous:
+        return delay
+    if "!" in current:
+        same = current.rsplit("!", 1)[0] == previous.rsplit("!", 1)[0]
+        return delay + (rng.uniform(.09, .32) if same else rng.uniform(.7, 2.1))
+    if current.startswith("Slide "):
+        same = current.split()[:2] == previous.split()[:2]
+        return delay + (rng.uniform(.25, .75) if same else rng.uniform(1, 3))
+    return delay
+
+
 class Package:
     """Keep the source layout and clear only text that will be typed."""
 
     def __init__(self, source):
         self.source = Path(source).resolve()
-        legacy = self.source.suffix.lower() == ".doc"
+        suffix = self.source.suffix.lower()
         self.adapter = adapter_for(self.source)
         with self.source.open("rb") as handle:
             self.digest = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -147,7 +165,15 @@ class Package:
         self.targets = {}
         self.contexts = {}
         self.shared_text = {}
-        self._archive = BytesIO(_convert_doc(self.source)) if legacy else self.source
+        self.locations = []
+        self.embedded = set()
+        self.drawings = set()
+        self._archive = self.source
+        if suffix == ".doc":
+            self._archive = BytesIO(_convert_doc(self.source))
+        elif suffix in {".ppt", ".xls"}:
+            from .office_legacy import convert
+            self._archive = BytesIO(convert(self.source))
         with ZipFile(self._archive) as archive:
             names = dict.fromkeys(archive.namelist())
             if self.adapter.main not in names or len(names) != len(archive.infolist()):
@@ -167,7 +193,8 @@ class Package:
             self.adapter.collect(self, names, read)
         self.total = sum(len(text) for _, text, _ in self.runs)
 
-    def add_segment(self, nodes, boundary, context):
+    def add_segment(self, nodes, boundary, context, location=""):
+        self.locations.append(location)
         key = nodes[0]
         if key in self.targets:
             # Shared text can appear at multiple locations. Each occurrence
@@ -236,11 +263,18 @@ class Package:
         rhythm = Rhythm(options.personality) if options.personality else None
         for index, (node, text, boundary) in enumerate(self.runs, 1):
             plan = build_hybrid_run_plan(text, run_id=str(index), profile=options.profile,
-                typo_rate=options.typo_rate, seed=_segment_seed(options.seed, "package", index),
+                typo_rate=0 if self.contexts[node] == "formula" else options.typo_rate,
+                seed=_segment_seed(options.seed, "package", index),
                 recognition_words=options.personality.recognition_words if options.personality else 4)
             actions = render_run_plan(plan, options.profile, options.speed,
                 _segment_seed(options.seed, "package:timing", index), rhythm=rhythm, boundary=boundary,
                 context=self.contexts[node])
+            if rhythm and self.locations[index - 1]:
+                delay = navigation_delay(self.locations[index - 2] if index > 1 else "",
+                                         self.locations[index - 1], self.contexts[node],
+                                         _segment_seed(options.seed, "navigation", index))
+                if delay:
+                    actions.insert(0, Pause(delay))
             if index <= skip and restoring:
                 restoring(index, skip)
             buf = Buffer()

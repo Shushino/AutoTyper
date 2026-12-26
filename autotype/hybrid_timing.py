@@ -63,7 +63,9 @@ def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | N
         factor = rhythm.factor(text) if rhythm else 1
         if rhythm and context:
             factor *= {"heading": 1.14, "table": 1.10, "reference": 1.18,
-                       "equation": 1.4, "url": 1.25}.get(context, 1)
+                       "equation": 1.4, "url": 1.25, "title": 1.18,
+                       "slide": 1.06, "notes": .96, "chart": 1.15, "diagramData": 1.12,
+                       "formula": 1.45, "cell": 1.08}.get(context, 1)
             factor *= 1 + 0.15 * max(0, 1 - rhythm.characters / 200)
         if rhythm and text.isalpha() and rng.random() < rhythm.personality.break_chance:
             actions.append(Pause(rng.uniform(1.2, 4.8)))

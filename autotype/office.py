@@ -7,7 +7,8 @@ from .office_powerpoint import PowerPoint
 from .office_excel import Excel
 
 
-FORMATS = {".docx": Word, ".doc": Word, ".pptx": PowerPoint, ".xlsx": Excel}
+FORMATS = {".docx": Word, ".doc": Word, ".pptx": PowerPoint, ".ppt": PowerPoint,
+           ".xlsx": Excel, ".xls": Excel}
 
 
 def adapter_for(source):

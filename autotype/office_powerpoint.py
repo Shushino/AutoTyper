@@ -1,7 +1,8 @@
-"""PowerPoint M1. Play slide paragraphs and notes in presentation order."""
+"""PowerPoint playback in presentation order, including nested groups."""
 from lxml import etree as ET
 
 from .relationships import ordered_parts, related_parts
+from .office_objects import objects
 
 
 def paragraphs(root, notes=False):
@@ -32,6 +33,27 @@ def paragraphs(root, notes=False):
             yield nodes
 
 
+def shapes(root):
+    tree = root.find("./{*}cSld/{*}spTree")
+    if tree is None:
+        yield root, "slide"
+        return
+
+    def walk(group):
+        for child in group:
+            if not isinstance(child.tag, str):
+                continue
+            if ET.QName(child).localname == "grpSp":
+                yield from walk(child)
+            else:
+                ph = child.find("./{*}nvSpPr/{*}nvPr/{*}ph")
+                title = ph is not None and ph.get("type") in {"title", "ctrTitle"}
+                yield child, "title" if title else "slide"
+
+    # Stable ordering keeps the author's shape order among peers.
+    yield from sorted(walk(tree), key=lambda pair: pair[1] != "title")
+
+
 class PowerPoint:
     main = "ppt/presentation.xml"
     extension = ".pptx"
@@ -40,12 +62,15 @@ class PowerPoint:
     def collect(cls, package, names, read):
         deck = read(cls.main, editable=False)
         links = related_parts(cls.main, names, read)
-        for kind, path in ordered_parts(deck, "./{*}sldIdLst/{*}sldId", links):
+        slides = ordered_parts(deck, "./{*}sldIdLst/{*}sldId", links)
+        for index, (kind, path) in enumerate(slides, 1):
             if kind != "slide":
                 raise ValueError("Unexpected slide relationship")
-            for nodes in paragraphs(read(path)):
-                package.add_segment(nodes, True, "slide")
+            for shape, context in shapes(read(path)):
+                for nodes in paragraphs(shape):
+                    package.add_segment(nodes, True, context, f"Slide {index}")
+            objects(package, path, names, read, f"Slide {index}")
             for relation, part in related_parts(path, names, read).values():
                 if relation == "notesSlide":
                     for nodes in paragraphs(read(part), notes=True):
-                        package.add_segment(nodes, True, "notes")
+                        package.add_segment(nodes, True, "notes", f"Slide {index} notes")

@@ -7,28 +7,37 @@ The installed shortcut command `autotype-studio` becomes available after
 
 ## Type while using another app
 
-Studio accepts Word DOCX (including Strict), trusted legacy DOC, PowerPoint PPTX
-and Excel XLSX. Background playback takes place in memory. Opening an Office
-window is unnecessary except for the hidden legacy Word conversion.
+Studio accepts DOCX (including Strict), PPTX and XLSX, plus trusted legacy
+DOC, PPT and XLS. Legacy import needs the corresponding desktop app even
+for dry runs. Studio converts a read-only snapshot in a hidden instance.
+If PowerPoint is already open, Studio may be unable to isolate it. Save your
+work and close PowerPoint before retrying. Use modern files where possible.
 
-**PowerPoint M1** follows presentation order. It replays ordinary DrawingML
-text in shapes and tables, then speaker notes, keeping formatting runs intact.
+**PowerPoint M2–M6** follows presentation order. Title placeholders come
+first, followed by other shapes in stored order, including nested groups.
+Studio replays text in shapes and tables, supported chart titles, literal
+labels, SmartArt data paragraphs and speaker notes. It preserves formatting.
+The status shows the slide number. Advanced timing adds slide review pauses.
 Fields, masters, layouts, transitions, embedded charts and media are preserved
 as package content. It does not click through slides or execute animations.
 
-**Excel M1** follows workbook sheet order and stored row and cell order.
+**Excel M2–M6** follows workbook sheet order and stored row and cell order.
 It replays shared strings at each use, inline rich text and literal numbers or
-dates in their stored representation. Formula expressions and cached results,
-boolean and error cells, charts, images and styles are preserved. Studio does
+dates in their stored representation. Studio displays cell addresses and
+replays stored formula text without simulated typos. It includes validation
+expressions and calculated table columns. Advanced timing varies by cell,
+sheet change and formula. Cached results, boolean and error cells, shared
+formula followers, charts, images and styles are preserved. Studio does
 not calculate formulas, interpret number formats or refresh linked data.
 Excel may recalculate when the file is opened.
 
-Neither M1 adapter supports legacy PPT/XLS or macro-enabled inputs. Use the
-same extension for output as input except for DOC, which becomes DOCX.
+Macro-enabled files are unsupported. Embedded objects stay opaque and are
+verified as package parts. Legacy output uses DOCX, PPTX or XLSX respectively.
+Verification uses the converted snapshot. Legacy rendering may change.
 Foreground Word and keyboard modes do not use these adapters.
 
 1. Browse for one or several supported files. Studio suggests a new name ending
-   in `_typed` beside each source. For legacy DOC the output is DOCX.
+   in `_typed` beside each source.
    **Jobs** lists the queue and session history. The destination field edits
    the first job. Later jobs use their suggested names.
 2. Choose a profile and click **Dry run**. This runs the actions without

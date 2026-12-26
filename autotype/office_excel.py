@@ -1,5 +1,7 @@
-"""Excel M1. Play literal cells in sheet order, leaving calculations intact."""
+"""Excel playback in workbook order. Keep formula results separate from input."""
+import re
 from .relationships import ordered_parts, related_parts
+from .office_objects import objects
 
 
 def string_nodes(container):
@@ -21,14 +23,20 @@ class Excel:
         for kind, name in links.values():
             if kind == "sharedStrings":
                 strings = [string_nodes(item) for item in read(name).findall("{*}si")]
-        for kind, path in ordered_parts(workbook, "./{*}sheets/{*}sheet", links):
+        selector = "./{*}sheets/{*}sheet"
+        for tab, (kind, path) in zip(workbook.findall(selector), ordered_parts(workbook, selector, links)):
             if kind == "chartsheet":
+                objects(package, path, names, read, tab.get("name", path))
                 continue
             if kind != "worksheet":
                 raise ValueError(f"Unsupported sheet type {kind}")
             sheet = read(path)
-            for cell in sheet.iterfind("./{*}sheetData/{*}row/{*}c"):
-                if cell.find("{*}f") is not None:
+            for address, cell in cells(sheet):
+                location = f"{tab.get('name', path)}!{address}"
+                formula = cell.find("{*}f")
+                if formula is not None:
+                    if formula.text:
+                        package.add_segment([formula], True, "formula", location)
                     continue
                 kind = cell.get("t", "n")
                 value = cell.find("{*}v")
@@ -46,4 +54,42 @@ class Excel:
                 else:
                     continue
                 if nodes:
-                    package.add_segment(nodes, True, "table")
+                    package.add_segment(nodes, True, "cell", location)
+            name = tab.get("name", path)
+            objects(package, path, names, read, name)
+            for rule in sheet.iterfind("./{*}dataValidations/{*}dataValidation"):
+                for field in ("formula1", "formula2"):
+                    expr = rule.find("{*}" + field)
+                    if expr is not None and expr.text:
+                        package.add_segment([expr], True, "formula", name + " validation")
+            for relation, part in related_parts(path, names, read).values():
+                if relation == "table":
+                    table = read(part)
+                    for column in table.iterfind("./{*}tableColumns/{*}tableColumn"):
+                        for tag in ("calculatedColumnFormula", "totalsRowFormula"):
+                            expr = column.find("{*}" + tag)
+                            if expr is not None and expr.text:
+                                package.add_segment([expr], True, "formula", table.get("name", name))
+
+
+def cells(sheet):
+    row_number = 0
+    for row in sheet.iterfind("./{*}sheetData/{*}row"):
+        row_number = int(row.get("r", row_number + 1))
+        column = 0
+        for cell in row.findall("{*}c"):
+            address = cell.get("r")
+            if address:
+                match = re.fullmatch(r"([A-Z]+)[1-9][0-9]*", address)
+                if not match:
+                    raise ValueError(f"Invalid cell address {address}")
+                column = 0
+                for letter in match[1]:
+                    column = column * 26 + ord(letter) - 64
+            else:
+                column += 1
+                n, address = column, str(row_number)
+                while n:
+                    n, digit = divmod(n - 1, 26)
+                    address = chr(65 + digit) + address
+            yield address, cell
