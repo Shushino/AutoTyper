@@ -7,7 +7,7 @@ The installed shortcut command `autotype-studio` becomes available after
 
 ## Type while using another app
 
-1. Choose a DOCX. Studio suggests a new file ending in `_typed.docx`.
+1. Choose a DOCX (including Strict) or a trusted legacy DOC. Studio suggests a new file ending in `_typed.docx`.
 2. Choose a profile and click **Dry run**. This runs the actions without
    sleeping, checks a temporary output against the original and displays a
    text excerpt. It leaves the destination and recovery file untouched.
@@ -15,7 +15,11 @@ The installed shortcut command `autotype-studio` becomes available after
    text in progress. Use Pause, Resume or Stop inside the window.
 4. Wait for **Saved and verified**. Open the new file in Word to see the layout.
 
-Studio runs independently of Word and the desktop keyboard. Its text view
+Studio never uses the desktop keyboard. DOCX playback runs independently of Word.
+For DOC, even a dry run needs desktop Word installed. Studio opens a temporary
+copy read-only in a separate hidden Word instance with macros disabled, converts
+it to DOCX and closes Word before playback. Verification compares the output to
+that conversion. Legacy layout may change during conversion. Its text view
 does not show page layout. Foreground Hybrid still uses Word COM and Windows
 keyboard input, so leave Word focused for those runs. Keyboard hotkeys and
 the foreground countdown do not apply in Studio.
@@ -53,8 +57,9 @@ metadata, comments, links, embedded objects and cached fields, carry over.
 Use trusted sources. It does not sanitize input or refresh Word fields.
 Before publishing, the engine checks the rebuilt XML and compares remaining
 part contents byte for byte. Word may repaginate when fonts or settings change.
-Signed and macro-enabled packages are unsupported. Convert legacy DOC to
-DOCX first. Background recovery cannot recover a foreground Word session.
+Signed and macro-enabled packages are unsupported. For alternate drawing
+representations, playback uses the first choice with text or the fallback,
+preserving the other branches. Background recovery cannot recover a foreground Word session.
 
 ## PowerShell
 

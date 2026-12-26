@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from io import BytesIO
 import json
 import os
 import random
@@ -25,7 +26,10 @@ from .hybrid_timing import Personality, Rhythm, render_run_plan
 
 
 STORY = re.compile(r"word/(document|header\d*|footer\d*|footnotes|endnotes)\.xml")
-TEXT = {qn("w:t"), qn("m:t")}
+STRICT = "{http://purl.oclc.org/ooxml/wordprocessingml/main}"
+MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+TEXT = {qn("w:t"), qn("m:t"), STRICT + "t", "{http://purl.oclc.org/ooxml/officeDocument/math}t"}
+PARAGRAPHS = {qn("w:p"), STRICT + "p"}
 
 
 @dataclass(frozen=True)
@@ -100,18 +104,83 @@ def _xml(root):
     return ET.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
 
 
+def _story_runs(root):
+    # Word stores alternative representations of the same drawing. Keep
+    # inactive branches intact but count and play only one representation.
+    ignored = set()
+    for group in root.iter(MC + "AlternateContent"):
+        chosen = next((branch for branch in group.iterchildren(MC + "Choice")
+                       if any(n.tag in TEXT and n.text for n in branch.iter())), None)
+        if chosen is None:
+            chosen = group.find(MC + "Fallback")
+        ignored.update(child for child in group if child is not chosen)
+
+    runs, last = [], {}
+    for node in root.iter():
+        if node.tag not in TEXT or not node.text:
+            continue
+        parents = list(node.iterancestors())
+        if ignored.intersection(parents):
+            continue
+        paragraph = next((p for p in parents if p.tag in PARAGRAPHS), None)
+        if paragraph is not None:
+            runs.append((node, paragraph))
+            last[paragraph] = node
+    for node, paragraph in runs:
+        yield node, node is last[paragraph]
+
+
+def _convert_doc(source):
+    """Convert a private snapshot in a separate, hidden Word instance."""
+    import shutil
+    try:
+        import pythoncom
+        from win32com.client import DispatchEx
+    except ImportError as exc:
+        raise ValueError("Legacy DOC requires Microsoft Word and pywin32") from exc
+    with tempfile.TemporaryDirectory() as folder:
+        snapshot = Path(folder) / "original.doc"
+        converted = snapshot.with_suffix(".docx")
+        shutil.copyfile(source, snapshot)
+        pythoncom.CoInitialize()
+        try:
+            word = DispatchEx("Word.Application")
+            if word.Visible or word.Documents.Count:
+                raise ValueError("Could not isolate Word for DOC conversion")
+            try:
+                word.AutomationSecurity = 3
+                word.DisplayAlerts = 0
+                doc = word.Documents.Open(str(snapshot), ReadOnly=True, Visible=False,
+                                          AddToRecentFiles=False, PasswordDocument="")
+                try:
+                    if doc.HasVBProject:
+                        raise ValueError("Macro-enabled documents are unsupported")
+                    doc.SaveAs2(str(converted), FileFormat=12, AddToRecentFiles=False)
+                finally:
+                    doc.Close(SaveChanges=0)
+            finally:
+                word.Quit(SaveChanges=0)
+        except pythoncom.com_error as exc:
+            raise ValueError("Word could not convert the legacy DOC. Check Word and the input file.") from exc
+        finally:
+            pythoncom.CoUninitialize()
+        return converted.read_bytes()
+
+
 class Package:
     """Keep the source layout and clear only text that will be typed."""
 
     def __init__(self, source):
         self.source = Path(source).resolve()
-        if self.source.suffix.lower() != ".docx":
-            raise ValueError("Background playback requires a DOCX file")
+        legacy = self.source.suffix.lower() == ".doc"
+        if not legacy and self.source.suffix.lower() != ".docx":
+            raise ValueError("Background playback requires a DOCX or DOC file")
         with self.source.open("rb") as handle:
             self.digest = hashlib.file_digest(handle, "sha256").hexdigest()
         self.parts = {}
         self.runs = []
-        with ZipFile(self.source) as archive:
+        self._archive = BytesIO(_convert_doc(self.source)) if legacy else self.source
+        with ZipFile(self._archive) as archive:
             names = archive.namelist()
             if "word/document.xml" not in names or len(names) != len(set(names)):
                 raise ValueError("Missing main document or duplicate package entries")
@@ -120,14 +189,11 @@ class Package:
             for name in sorted(filter(STORY.fullmatch, names), key=lambda n: n != "word/document.xml"):
                 root = _parse(archive.read(name))
                 self.parts[name] = root
-                for paragraph in root.iter(qn("w:p")):
-                    nodes = [node for node in paragraph.iter() if node.tag in TEXT and node.text
-                             and next(node.iterancestors(qn("w:p"))) is paragraph]
-                    for node in nodes:
-                        self.runs.append((node, node.text, node is nodes[-1]))
-                        node.text = None
+                for node, boundary in _story_runs(root):
+                    self.runs.append((node, node.text, boundary))
+                    node.text = None
         self.total = sum(len(text) for _, text, _ in self.runs)
-        if not self.parts["word/document.xml"].findall(qn("w:body")):
+        if not any(n.tag in {qn("w:body"), STRICT + "body"} for n in self.parts["word/document.xml"]):
             raise ValueError("Missing Word body")
 
     def preview(self, limit=1500):
@@ -141,7 +207,7 @@ class Package:
         return "".join(lines)[:limit]
 
     def verify(self, path):
-        with ZipFile(self.source) as original, ZipFile(path) as output:
+        with ZipFile(self._archive) as original, ZipFile(path) as output:
             if original.namelist() != output.namelist():
                 raise ValueError("Package inventory mismatch")
             for name in original.namelist():
@@ -160,7 +226,7 @@ class Package:
                 raise ValueError("Source changed during playback")
         with tempfile.TemporaryDirectory(dir=output.parent) as folder:
             candidate = Path(folder) / "result.docx"
-            with ZipFile(self.source) as original, ZipFile(candidate, "w") as dest:
+            with ZipFile(self._archive) as original, ZipFile(candidate, "w") as dest:
                 for entry in original.infolist():
                     name = entry.filename
                     data = _xml(self.parts[name]) if name in self.parts else original.read(entry)

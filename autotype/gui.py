@@ -114,7 +114,7 @@ class Studio:
         wrap.pack(fill="both", expand=True)
         wrap.columnconfigure(0, weight=1)
         ttk.Label(wrap, text="AutoTyper Studio", font=("Segoe UI Semibold", 21)).grid(sticky="w")
-        ttk.Label(wrap, text="BACKGROUND DOCX    /    Your keyboard stays free. Word can remain closed.",
+        ttk.Label(wrap, text="BACKGROUND    /    Your keyboard stays free. Legacy DOC requires Microsoft Word.",
                   foreground="#006b61").grid(sticky="w", pady=(0, 12))
         files = ttk.Frame(wrap)
         files.grid(sticky="ew")
@@ -162,7 +162,7 @@ class Studio:
         resume = ttk.Checkbutton(presets, text="Resume checkpoint", variable=self.resume)
         resume.pack(side="right")
         self.inputs.extend([self.name, save, resume])
-        self.status = tk.StringVar(value="Choose a DOCX for a dry run")
+        self.status = tk.StringVar(value="Choose a DOCX or DOC for a dry run")
         self.info = tk.StringVar(value="Live runs save recovery progress beside the new copy.")
         ttk.Label(wrap, textvariable=self.status, font=("Segoe UI Semibold", 13)).grid(sticky="w", pady=(12, 4))
         self.bar = ttk.Progressbar(wrap, maximum=1)
@@ -187,7 +187,7 @@ class Studio:
         root.after(75, self.poll)
 
     def choose(self):
-        path = filedialog.askopenfilename(filetypes=[("Word document", "*.docx")])
+        path = filedialog.askopenfilename(filetypes=[("Word document", "*.docx *.doc")])
         if path:
             self.source.set(path)
             src = Path(path)

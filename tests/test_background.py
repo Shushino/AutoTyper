@@ -54,3 +54,37 @@ def test_altered_package_refused(tmp_path):
     with pytest.raises(ValueError, match="Verification"):
         job.save(dest)
     assert not dest.exists()
+
+
+def test_strict_and_alternate_text_order(tmp_path):
+    source = tmp_path / "strict.docx"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("word/document.xml", """
+        <w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"
+          xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+          xmlns:m="http://purl.oclc.org/ooxml/officeDocument/math">
+        <w:body><w:p><w:r><w:t>before</w:t>
+        <mc:AlternateContent>
+            <mc:Choice><w:p><w:r><w:t>box</w:t></w:r></w:p></mc:Choice>
+            <mc:Fallback><w:p><w:r><w:t>old box</w:t></w:r></w:p></mc:Fallback>
+        </mc:AlternateContent><w:t>after</w:t>
+        <mc:AlternateContent><mc:Choice/><mc:Fallback><w:t>fallback</w:t></mc:Fallback>
+        </mc:AlternateContent></w:r><m:r><m:t>x</m:t></m:r></w:p></w:body></w:document>""")
+    job = Package(source)
+    assert [text for _, text, _ in job.runs] == ["before", "box", "after", "fallback", "x"]
+    job.play(Options(), wait=None)
+    job.save(tmp_path / "copy.docx")
+
+
+def test_legacy_snapshot_and_source_guard(tmp_path, monkeypatch):
+    source = tmp_path / "original.doc"
+    source.write_bytes(b"legacy")
+    converted = fixture(tmp_path / "converted.docx").read_bytes()
+    monkeypatch.setattr("autotype.background._convert_doc", lambda path: converted)
+    job = Package(source)
+    job.play(Options(), wait=None)
+    job.save(tmp_path / "copy.docx")
+    assert source.read_bytes() == b"legacy"
+    source.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Source changed"):
+        job.save(tmp_path / "second.docx")
