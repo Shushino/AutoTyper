@@ -8,6 +8,16 @@ from autotype.background import Options
 from autotype.gui import Control, worker
 
 
+def test_windowless_check(tmp_path):
+    from autotype.gui import check_files
+    path = tmp_path / "demo.docx"
+    assert check_files([]) == 2
+    assert check_files([path]) == 1
+    Document().save(path)
+    assert check_files([path]) == 0
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_worker_controls_and_resume(tmp_path):
     path = tmp_path / "in.docx"
     dest = tmp_path / "typed.docx"
@@ -81,6 +91,10 @@ def test_studio_queue_roundtrip(tmp_path, monkeypatch):
             doc = Document()
             doc.add_paragraph("Hi")
             doc.save(src)
+        studio.select_files(paths)
+        studio.batch = [(paths[1], tmp_path / "0_typed.xlsx")]
+        studio.start(True)
+        assert "recovery path" in studio.info.get() and not studio.control
         studio.select_files(paths)
         studio.values["Speed (WPM)"].set("1000")
         studio.values["Break chance (%)"].set("0")

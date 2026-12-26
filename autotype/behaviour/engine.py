@@ -7,7 +7,7 @@ from typing import Iterable, Sequence
 from ..actions import Action, KeyPress, Pause, TypeText
 from .profiles import BehaviourProfile, get_profile
 from .timing import character_pause_seconds, estimate_total_duration
-from .typos import TypoSummary, _apply_typo_behaviour_with_summary
+from .typos import _apply_typo_behaviour_with_summary
 
 
 @dataclass(frozen=True, slots=True)

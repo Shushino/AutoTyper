@@ -6,7 +6,6 @@ import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Callable
 
 from .controller import RunController
 from .config import DEFAULT_PAUSE_KEY, DEFAULT_STOP_KEY

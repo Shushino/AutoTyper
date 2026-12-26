@@ -39,7 +39,7 @@ def compare(first, second, dpi=120):
         if len(a) != len(b):
             raise ValueError(f"Different page counts ({len(a)} and {len(b)})")
         differences = []
-        for left, right in zip(a, b):
+        for left, right in zip(a, b, strict=True):
             with Image.open(left) as x, Image.open(right) as y:
                 differences.append(pixel_count(x, y))
         return differences

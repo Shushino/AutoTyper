@@ -1,5 +1,7 @@
 # AutoType
 
+[Download AutoTyper Studio for Windows](https://github.com/Shushino/AutoTyper/releases/latest) · [Studio guide](docs/studio.md)
+
 AutoType is a Windows-only Python project for controlled keyboard automation.
 
 ## Current Milestone

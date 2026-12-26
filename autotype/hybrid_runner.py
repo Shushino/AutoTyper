@@ -238,7 +238,7 @@ class HybridRunner:
                 self._status(f"[Hybrid mode] Typing {target}...")
             resume_check = {"required": False, "paused": False}
 
-            def status_callback(state: RunState, _: str) -> None:
+            def status_callback(state: RunState, _: str, resume_check=resume_check) -> None:
                 if state == RunState.PAUSED:
                     resume_check["paused"] = True
                 elif state == RunState.RUNNING and resume_check["paused"]:

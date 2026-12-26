@@ -1,5 +1,26 @@
 # AutoTyper Studio
 
+## Windows release
+
+Download **AutoTyperStudio.exe** from [GitHub Releases](https://github.com/Shushino/AutoTyper/releases).
+It includes Python and Tk. Run the EXE directly or drop supported files onto
+the executable to preselect them. For an unattended input check use
+`AutoTyperStudio.exe --dry-run file1.docx file2.xlsx` and wait for exit.
+Code 0 means all verified, 1 means validation failed and 2 indicates missing
+arguments or an unsupported extension. This check creates no destination file.
+The executable is unsigned. A SHA-256 checksum accompanies each build.
+
+To resume after a shutdown, pause and then stop the job. Wait for **Stopped**
+before shutting down. Keep the original, output location and .atstate file.
+After restarting, choose that same input and destination, restore the settings
+including seed and review pauses, select **Resume checkpoint** and start.
+Only the active file resumes. Re-add other queued documents manually.
+
+To build locally on Windows, install `python -m pip install -e ".[build]"`
+and run `.\build-studio.ps1 -OutputDirectory "$env:TEMP\AutoTyper-release"`.
+
+## Running from source
+
 Double-click **AutoTyper Studio.pyw** in the project folder or run
 `python -m autotype --gui`. The Windows Python installation needs Tk.
 The installed shortcut command `autotype-studio` becomes available after

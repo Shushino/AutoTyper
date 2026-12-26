@@ -24,7 +24,7 @@ class Excel:
             if kind == "sharedStrings":
                 strings = [string_nodes(item) for item in read(name).findall("{*}si")]
         selector = "./{*}sheets/{*}sheet"
-        for tab, (kind, path) in zip(workbook.findall(selector), ordered_parts(workbook, selector, links)):
+        for tab, (kind, path) in zip(workbook.findall(selector), ordered_parts(workbook, selector, links), strict=True):
             if kind == "chartsheet":
                 objects(package, path, names, read, tab.get("name", path))
                 continue

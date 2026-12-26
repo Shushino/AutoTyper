@@ -13,7 +13,6 @@ from tkinter import filedialog, ttk
 
 from .background import Options, Package, Checkpoint
 from .office import FORMATS, adapter_for
-from .behaviour.profiles import PROFILES
 from .hybrid_timing import Personality
 
 
@@ -119,53 +118,6 @@ class Studio:
         self.pending = []
         self.history = []
         self.last_output = None
-        root.title("AutoTyper Studio")
-        root.minsize(800, 660)
-        root.geometry("920x735")
-        root.configure(bg="#f2f5f9")
-        style = ttk.Style(root)
-        style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10), foreground="#192f46", background="#f2f5f9")
-        style.configure("TEntry", padding=5, fieldbackground="white")
-        style.configure("TButton", padding=(12, 7), background="#e1e9f1", borderwidth=0)
-        style.configure("Primary.TButton", foreground="white", background="#006b61")
-        style.map("Primary.TButton", background=[("active", "#00534b"), ("disabled", "#879ca5")])
-        style.configure("TProgressbar", background="#008578", troughcolor="#dbe5ee", thickness=9)
-        wrap = ttk.Frame(root, padding=(24, 16))
-        wrap.pack(fill="both", expand=True)
-        wrap.columnconfigure(0, weight=1)
-        ttk.Label(wrap, text="AutoTyper Studio", font=("Segoe UI Semibold", 21)).grid(sticky="w")
-        ttk.Label(wrap, text="BACKGROUND    /    Your keyboard stays free. Legacy files require desktop Office.",
-                  foreground="#006b61").grid(sticky="w", pady=(0, 12))
-        files = ttk.Frame(wrap)
-        files.grid(sticky="ew")
-        files.columnconfigure(1, weight=1)
-        self.inputs = []
-        self.source, self.output = tk.StringVar(), tk.StringVar()
-        for i, (name, var, command) in enumerate([("Original", self.source, self.choose),
-                                                ("New copy", self.output, self.destination)]):
-            ttk.Label(files, text=name, width=11).grid(row=i, column=0, sticky="w")
-            entry = ttk.Entry(files, textvariable=var)
-            entry.grid(row=i, column=1, sticky="ew", pady=3)
-            button = ttk.Button(files, text="Browse", command=command)
-            button.grid(row=i, column=2, padx=(8, 0))
-            self.inputs.extend([entry, button])
-        options = ttk.Frame(wrap)
-        options.grid(sticky="ew", pady=12)
-        self.values = {}
-        fields = [("Profile", "natural"), ("Speed (WPM)", "55"), ("Typo rate (%)", "3.5"), ("Seed", "42"),
-                  ("Fatigue (%)", "20"), ("Break chance (%)", "1.2"), ("Early fixes (%)", "65"), ("Delay (words)", "7")]
-        for i, (label, default) in enumerate(fields):
-            r, c = divmod(i, 4)
-            options.columnconfigure(c, weight=1, uniform="field")
-            var = self.values[label] = tk.StringVar(value=default)
-            ttk.Label(options, text=label).grid(row=2*r, column=c, sticky="w")
-            widget = ttk.Entry(options, textvariable=var, width=10) if i else ttk.Combobox(
-                options, textvariable=var, values=list(PROFILES), state="readonly", width=10)
-            widget.grid(row=2*r+1, column=c, sticky="ew", padx=(0, 9), pady=(2, 5))
-            self.inputs.append(widget)
-        presets = ttk.Frame(wrap)
-        presets.grid(sticky="ew")
         self.preset_file = Path(os.getenv("APPDATA", Path.home())) / "AutoTyper" / "studio-presets.json"
         try:
             self.presets = json.loads(self.preset_file.read_text(encoding="utf-8"))
@@ -173,49 +125,10 @@ class Studio:
                 self.presets = {}
         except (OSError, ValueError):
             self.presets = {}
-        self.name = ttk.Combobox(presets, values=sorted(self.presets), width=19)
-        self.name.set("My profile")
-        self.name.pack(side="left")
-        self.name.bind("<<ComboboxSelected>>", self.load)
-        save = ttk.Button(presets, text="Save preset", command=self.save)
-        save.pack(side="left", padx=8)
-        self.resume = tk.BooleanVar()
-        resume = ttk.Checkbutton(presets, text="Resume checkpoint", variable=self.resume)
-        resume.pack(side="right")
-        self.inputs.extend([self.name, save, resume])
-        self.review = tk.BooleanVar(value=True)
-        review = ttk.Checkbutton(presets, text="Review pauses", variable=self.review)
-        review.pack(side="right", padx=8)
-        self.inputs.append(review)
-        self.status = tk.StringVar(value="Choose one or more Office files for a dry run")
-        self.info = tk.StringVar(value="Live runs save recovery progress beside the new copy.")
-        ttk.Label(wrap, textvariable=self.status, font=("Segoe UI Semibold", 13)).grid(sticky="w", pady=(12, 4))
-        self.bar = ttk.Progressbar(wrap, maximum=1)
-        self.bar.grid(sticky="ew")
-        ttk.Label(wrap, textvariable=self.info, wraplength=740).grid(sticky="w", pady=(5, 10))
-        self.preview = tk.Text(wrap, font=("Segoe UI", 11), wrap="word", padx=14, pady=10,
-                               height=5, state="disabled", relief="flat", foreground="#19334c")
-        self.preview.grid(sticky="nsew")
-        wrap.rowconfigure(int(self.preview.grid_info()["row"]), weight=1)
-        actions = ttk.Frame(wrap)
-        actions.grid(sticky="ew", pady=(12, 0))
-        for text, command, primary in [("Dry run", lambda: self.start(True), False),
-                                        ("Start typing", lambda: self.start(False), True)]:
-            btn = ttk.Button(actions, text=text, command=command, style="Primary.TButton" if primary else "TButton")
-            btn.pack(side="left", padx=(0, 8))
-            self.inputs.append(btn)
-        self.stop = ttk.Button(actions, text="Stop", command=self.cancel, state="disabled")
-        self.stop.pack(side="right")
-        self.pause = ttk.Button(actions, text="Pause", command=self.toggle, state="disabled")
-        self.pause.pack(side="right", padx=8)
-        self.jobs = ttk.Button(actions, text="Jobs", command=self.show_jobs)
-        self.jobs.pack(side="left")
-        for label, folder in [("Open copy", False), ("Folder", True)]:
-            button = ttk.Button(actions, text=label, command=lambda f=folder: self.open_result(f))
-            button.pack(side="left", padx=(6, 0))
-        self.source.trace_add("write", self.clear_batch)
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        root.after(75, self.poll)
+        self.presets = {k: v for k, v in self.presets.items()
+                        if isinstance(v, dict) and isinstance(v.get("review", True), bool)}
+        from .studio_view import build
+        build(self, root)
 
     def clear_batch(self, *_):
         if getattr(self, "switching", False):
@@ -287,7 +200,10 @@ class Studio:
             self.presets[name] = {k: v.get() for k,v in self.values.items()}
             self.presets[name]["review"] = self.review.get()
             self.preset_file.parent.mkdir(parents=True, exist_ok=True)
-            self.preset_file.write_text(json.dumps(self.presets, indent=2), encoding="utf-8")
+            with tempfile.TemporaryDirectory(dir=self.preset_file.parent) as staging:
+                candidate = Path(staging) / "presets.json"
+                candidate.write_text(json.dumps(self.presets, indent=2), encoding="utf-8")
+                os.replace(candidate, self.preset_file)
             self.name.configure(values=sorted(self.presets))
             self.status.set("Preset saved")
         except (ValueError, OSError) as exc:
@@ -311,6 +227,8 @@ class Studio:
                 raise ValueError("Resume one file at a time")
             if len({out.resolve() for _, out in items}) != len(items):
                 raise ValueError("Two documents have the same output path")
+            if len({out.with_suffix(".atstate").resolve() for _, out in items}) != len(items):
+                raise ValueError("Two jobs share a recovery path. Choose different output names.")
             for src, out in items:
                 if (not src.is_file() or out.exists() or not out.parent.is_dir()
                         or out.suffix.lower() != adapter_for(src).extension):
@@ -335,6 +253,9 @@ class Studio:
         self.status.set("Verifying a dry run" if self.dry else "Typing in the background")
         self.bar["value"] = 0
         self.info.set("Preparing the document…")
+        self.preview.configure(state="normal")
+        self.preview.delete("1.0", "end")
+        self.preview.configure(state="disabled")
         threading.Thread(target=worker, args=(self.events, self.control, Path(self.source.get()),
                          Path(self.output.get()), self.settings, self.dry, self.resume.get()), daemon=True).start()
 
@@ -378,7 +299,9 @@ class Studio:
                 self.control = None
                 self.history.append(f"{time.strftime('%H:%M:%S')}    {data[0]}    {self.source.get()}")
                 if kind == "done" and not self.dry:
-                    self.last_output = Path(self.output.get())
+                    self.last_output = Path(self.output.get()).resolve()
+                    for button in self.results:
+                        button.state(['!disabled'])
                 if kind == "done" and self.pending and not stopped:
                     src, dest = self.pending.pop(0)
                     self.switching = True
@@ -415,9 +338,28 @@ class Studio:
         self.root.after(75, self.poll)
 
 
-def main():
+def check_files(files):
+    """Validate inputs with the same worker as the Dry run button."""
+    if not files:
+        return 2
+    with tempfile.TemporaryDirectory() as directory:
+        for src in files:
+            try:
+                target = Path(directory) / ("result" + adapter_for(src).extension)
+            except ValueError:
+                return 2
+            events = queue.Queue()
+            worker(events, Control(), src, target, Options(personality=Personality()), True, False)
+            if events.queue[-1][0] != "done":
+                return 1
+    return 0
+
+
+def main(files=()):
     root = tk.Tk()
-    Studio(root)
+    ui = Studio(root)
+    if files:
+        ui.select_files(files)
     root.mainloop()
 
 
