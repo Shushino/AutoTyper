@@ -1,0 +1,86 @@
+"""Hybrid timing. Only the semantic planner may introduce typing mistakes."""
+
+from __future__ import annotations
+
+import random
+from dataclasses import replace
+from os.path import commonprefix
+
+from .actions import KeyPress, Pause, TypeText
+from .behaviour.profiles import get_profile
+from .behaviour.timing import clamp, punctuation_delay, sample_word_boundary_delay
+from .hybrid_corrections import (
+    DelayedCorrection, HybridCorrectionStep, HybridRunPlan, LocalCorrection, TypeSegment,
+)
+
+
+def render_run_plan(plan: HybridRunPlan, profile: str, wpm: float, seed: int | None, *, boundary=False) -> list[object]:
+    """Render one owned run, keeping timing randomness independent of typo selection."""
+    rng = random.Random(seed)
+    style = get_profile(profile)
+    baseline = 12.0 * style.speed_multiplier / wpm
+    # Keep the fast safety floor. At slow speeds the requested baseline must
+    # still be possible, even if it exceeds the ordinary profile ceiling.
+    ceiling = max(style.max_character_delay, baseline * 1.5)
+    actions: list[object] = []
+    pace = 1.0
+
+    def type_text(text: str, following: str = "") -> None:
+        nonlocal pace
+        if text.isalpha():
+            # Nearby words share a tempo, with modest bursts and hesitations.
+            pace = clamp(1 + 0.55 * (pace - 1) + rng.gauss(0, style.jitter_stddev), 0.65, 1.55)
+        for i, char in enumerate(text):
+            next_char = text[i + 1:i + 2] or following
+            delay = clamp(baseline * rng.gauss(pace, style.jitter_stddev),
+                          style.min_character_delay, ceiling)
+            if char == " ":
+                delay += sample_word_boundary_delay(rng, style)
+            elif char in ".?!,;:":
+                # A decimal point, URL separator or middle of an ellipsis
+                # isn't a sentence boundary.
+                if not next_char or next_char.isspace() or next_char in "'’”)]\"":
+                    delay += punctuation_delay(char, style) * rng.uniform(0.75, 1.25)
+                    if char in ".?!" and rng.random() < style.thinking_pause_probability:
+                        delay += rng.uniform(style.thinking_pause_min, style.thinking_pause_max)
+            actions.extend((TypeText(char), Pause(delay)))
+
+    # Coordinates use the uncorrected stream. Shift only later regions, but
+    # account for every completed length change when returning to the tail.
+    executed_regions: list[tuple[int, int]] = []
+    total_length_delta = 0
+    for index, event in enumerate(plan.events):
+        if isinstance(event, TypeSegment):
+            following = plan.events[index + 1] if index + 1 < len(plan.events) else None
+            next_char = following.text[:1] if isinstance(following, TypeSegment) else ""
+            type_text(event.text, next_char)
+        elif isinstance(event, Pause):
+            actions.append(event)
+        elif isinstance(event, LocalCorrection):
+            type_text(event.wrong_text)
+            shared = len(commonprefix((event.wrong_text, event.correct_text)))
+            actions.append(Pause(rng.uniform(style.thinking_pause_min, style.thinking_pause_max)))
+            for _ in event.wrong_text[shared:]:
+                actions.extend((KeyPress("BACKSPACE"), Pause(rng.uniform(0.045, 0.105))))
+            type_text(event.correct_text[shared:])
+        elif isinstance(event, DelayedCorrection):
+            shift = sum(delta for end, delta in executed_regions if end <= event.target_start)
+            correction = replace(
+                event,
+                target_start=event.target_start + shift,
+                target_end=event.target_end + shift,
+                return_offset=event.return_offset + total_length_delta,
+            )
+            actions.append(HybridCorrectionStep("select", correction))
+            actions.append(HybridCorrectionStep("delete", correction))
+            actions.append(HybridCorrectionStep("prepare", correction))
+            type_text(correction.correct_text)
+            actions.append(HybridCorrectionStep("restore", correction))
+            delta = len(correction.correct_text) - len(correction.expected_wrong_text)
+            executed_regions.append((event.target_end, delta))
+            total_length_delta += delta
+        else:
+            raise TypeError(f"Unknown Hybrid plan event: {type(event)!r}")
+    if boundary and actions:
+        actions.append(Pause(style.newline_pause * rng.uniform(0.65, 1.35)))
+    return actions

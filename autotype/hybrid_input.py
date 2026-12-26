@@ -268,6 +268,23 @@ def load_hybrid_plan(path: Path) -> HybridDocumentPlan:
     if toc_depth:
         raise HybridInputError("Unclosed table of contents field.")
     layout = None
+    if len(document.sections) > 1:
+        _warn(warnings, "sections", "section breaks and per-section page layouts are not reproduced")
+    # Scan once per type so repeated references don't flood the terminal.
+    for tag, kind, detail in (
+        ("w:altChunk", "embedded content", "imported document content is skipped"),
+        ("w:ins", "tracked changes", "tracked insertions may be omitted"),
+        ("w:moveTo", "tracked changes", "moved text may be omitted"),
+        ("w:footnoteReference", "footnotes", "footnote markers and text are skipped"),
+        ("w:endnoteReference", "endnotes", "endnote markers and text are skipped"),
+        ("w:fldSimple", "fields", "simple body fields are skipped"),
+        ("w:sym", "symbols", "font-specific symbols are skipped"),
+        ("m:oMath", "equations", "Word equations are skipped"),
+    ):
+        if document.element.body.find(".//" + qn(tag)) is not None:
+            _warn(warnings, kind, detail)
+    if document.element.body.xpath(".//w:p/w:sdt"):
+        _warn(warnings, "content control", "inline content controls are skipped")
     if len(document.sections) == 1:
         section = document.sections[0]
         values = (section.page_width, section.page_height, section.top_margin,

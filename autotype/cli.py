@@ -28,7 +28,7 @@ from .hotkeys import WindowsHotkeyMonitor
 from .input import InputError, load_input_content, resolve_input_path
 from .hybrid_input import HybridInputError, load_hybrid_plan
 from .hybrid_source import prepare_hybrid_source
-from .hybrid_runner import HybridRunError, HybridRunner
+from .hybrid_runner import HybridRunError, HybridRunner, preview_timing
 from .hybrid_word import HybridSyncTrace, HybridWordAdapter
 from .focus import WordFocusGuard
 from .planner import build_actions_from_content
@@ -399,6 +399,16 @@ def _run_hybrid_target(args: argparse.Namespace, settings: AppSettings) -> int:
 
         if args.dry_run:
             print(_render_hybrid_dry_run(plan, converted_legacy_doc=prepared.converted_legacy_doc))
+            if not plan.unsupported:
+                seconds, local, delayed = preview_timing(
+                    plan, profile=settings.profile, wpm=settings.speed,
+                    typo_rate=settings.typo_rate, seed=args.seed,
+                )
+                print(f"Profile: {settings.profile} | Requested speed: {settings.speed:g} WPM")
+                print(f"Planned pauses: {seconds:.1f}s (excludes countdown and Word processing)")
+                print(f"Corrections: {local} immediate, {delayed} delayed")
+                if args.seed is None:
+                    print("Random sample. Supply --seed to repeat this plan.")
             return 0
         return _run_hybrid_plan(args, settings, plan)
     finally:
@@ -446,7 +456,11 @@ def _run_hybrid_plan(args: argparse.Namespace, settings: AppSettings, plan) -> i
 
 def _render_hybrid_dry_run(plan, *, converted_legacy_doc: bool = False) -> str:
     unsupported = "none" if not plan.unsupported else "; ".join(f"{item.kind}: {item.detail}" for item in plan.unsupported)
-    warnings = "none" if not plan.warnings else "; ".join(f"{item.kind}: {item.detail}" for item in plan.warnings)
+    image_kinds = {"image", "drawing", "floating image", "linked image"}
+
+    def warning_text(images):
+        return "; ".join(f"{item.kind}: {item.detail}" for item in plan.warnings
+                         if (item.kind in image_kinds) == images) or "none"
     return "\n".join(
         (
             "[HYBRID DRY RUN]",
@@ -467,7 +481,8 @@ def _render_hybrid_dry_run(plan, *, converted_legacy_doc: bool = False) -> str:
             f"Tables: {plan.table_count}",
             f"Cells: {plan.cell_count}",
             f"Unsupported: {unsupported}",
-            f"Image warnings: {warnings}",
+            f"Image warnings: {warning_text(True)}",
+            f"Content warnings: {warning_text(False)}",
             "Workflow: COM creates supported structures and formatting; Windows keyboard input types text visibly.",
             "COM: contacted for legacy .doc conversion" if converted_legacy_doc else "COM: not imported or contacted",
             "No Word document was changed.",

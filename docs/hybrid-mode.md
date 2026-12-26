@@ -106,6 +106,31 @@ decimal markers: source numbering formats such as `lowerLetter` are
 approximated as decimal numbers, and custom `lvlText` markers are not
 replicated.
 
+### Timing and corrections
+
+Try a repeatable preview before giving Word the keyboard.
+
+```powershell
+python -m autotype --target hybrid --file .\report.docx --profile natural --speed 55 --typo-rate 0.035 --seed 42 --dry-run
+```
+
+The preview reports planned pauses and immediate and delayed corrections.
+Review both image and content warnings. Skipped equations, footnotes,
+endnotes and tracked insertions can leave gaps even when typing completes.
+For legacy `.doc` input, close the source document before conversion.
+Hybrid checks the running Word instance for an open source and temporarily
+disables macros for the automated open, restoring the previous setting afterward.
+Keep the same seed, source and settings for the live run. Actual elapsed
+time includes the countdown, keyboard dispatch, Word synchronization and
+layout work. WPM sets a baseline of five characters per word. Profile speed
+multipliers, minimum delays, punctuation and corrections affect the result.
+High WPM values eventually reach the minimum delay for the chosen profile.
+
+Adjacent words share a changing pace. Sentence pauses vary, and a decimal
+point inside a number does not trigger a sentence pause. A line or paragraph
+ending adds a pause. An immediate correction keeps the matching prefix,
+pauses briefly, then backspaces and retypes the differing suffix.
+
 Hybrid delayed corrections use Word COM only to select an already-verified
 wrong word, then use visible keyboard Backspace and retyping. They never send
 keyboard navigation or selection shortcuts, and cannot cross a run, paragraph,
@@ -113,7 +138,8 @@ or table-cell boundary. If the expected text, owned caret, range, cell, or
 document state cannot be verified, Hybrid stops safely. See
 [Delayed correction architecture](delayed-correction-architecture.md).
 With typos enabled or a sync trace active, Hybrid checks Word after each
-visible mutation. For typo-free runs on Word windows with a usable handle,
+visible mutation and checks focus before typing or correcting. For
+typo-free runs on Word windows with a usable handle,
 Hybrid checks the foreground window before every character and verifies the
 owned text and caret at most every 16 characters, at run boundaries and on
 resume. A change within the same window may take up to 16 characters to detect.

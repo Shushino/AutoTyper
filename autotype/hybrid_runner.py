@@ -10,8 +10,8 @@ from tempfile import TemporaryDirectory
 from typing import Callable
 import zlib
 
-from .behaviour import apply_human_behaviour
-from .actions import KeyPress, Pause, TypeText
+from .actions import KeyPress, Pause
+from .hybrid_timing import render_run_plan
 from .config import TypingConfig
 from .config import DEFAULT_PAUSE_KEY, DEFAULT_STOP_KEY
 from .controller import RunController, RunResult, RunState
@@ -24,7 +24,6 @@ from .hybrid_corrections import (
     DelayedCorrection,
     HybridCorrectionStep,
     LocalCorrection,
-    TypeSegment,
     build_hybrid_run_plan,
 )
 
@@ -116,7 +115,7 @@ class HybridRunner:
             blocks = plan.blocks
             contents = []
             batch_guard = getattr(self._adapter, "batch_guard", None)
-            window_check = batch_guard(context) if batch_guard and not self._typo_rate and blocks else None
+            window_check = batch_guard(context) if batch_guard and blocks else None
             for block_index, block in enumerate(blocks, start=1):
                 try:
                     if isinstance(block, HybridTOC):
@@ -188,7 +187,8 @@ class HybridRunner:
         window_check=None,
     ) -> int:
         completed = 0
-        for run_index, item in enumerate(_split_line_breaks(paragraph.runs), start=1):
+        items = tuple(_split_line_breaks(paragraph.runs))
+        for run_index, item in enumerate(items, start=1):
             if item is None:
                 self._focus.ensure_word_foreground()
                 self._adapter.insert_line_break(context)
@@ -218,7 +218,8 @@ class HybridRunner:
                 typo_rate=self._typo_rate,
                 seed=_segment_seed(self._seed, target, run_index),
             )
-            actions = self._render_run_plan(plan, run, target, run_index)
+            actions = self._render_run_plan(plan, run, target, run_index,
+                                            boundary=_ends_line(items, run_index))
             self._validate_actions(actions)
             if completed == 0:
                 self._status(f"[Hybrid mode] Typing {target}...")
@@ -230,7 +231,10 @@ class HybridRunner:
                 elif state == RunState.RUNNING and resume_check["paused"]:
                     resume_check["required"] = True
 
-            executor = _ResumeCheckedExecutor(self._executor, self._adapter, context, self._focus, resume_check, lease, run, window_check)
+            executor = _ResumeCheckedExecutor(
+                self._executor, self._adapter, context, self._focus, resume_check, lease, run, window_check,
+                batch=not self._typo_rate and getattr(self._adapter, "allow_batching", True),
+            )
             controller = self._controller_factory(executor=executor, config=self._config, status_callback=status_callback)
             monitor = self._hotkey_monitor_factory(
                 controller=controller,
@@ -251,57 +255,9 @@ class HybridRunner:
             completed += 1
         return completed
 
-    def _render_run_plan(self, plan, run, target: str, run_index: int) -> list[object]:
-        """Expand semantic events into controller-checkpointed Hybrid steps."""
-        actions: list[object] = []
-        correction_index = 0
-        # Corrections execute in due order, which can differ from their source
-        # region order. A completed correction moves only planner offsets that
-        # lie after its region, while the return point is the stream end and
-        # moves with every completed delta.
-        executed_regions: list[tuple[int, int, int]] = []
-        total_length_delta = 0
-        for event_index, event in enumerate(plan.events):
-            if isinstance(event, TypeSegment):
-                actions.extend(self._timed_text(event.text, target, run_index, event_index))
-            elif isinstance(event, Pause):
-                actions.append(event)
-            elif isinstance(event, LocalCorrection):
-                actions.extend(self._timed_text(event.wrong_text, target, run_index, event_index))
-                actions.extend(KeyPress("BACKSPACE") for _ in event.wrong_text)
-                actions.extend(self._timed_text(event.correct_text, target, run_index, event_index + 10000))
-            elif isinstance(event, DelayedCorrection):
-                correction_index += 1
-                shift = sum(delta for start, end, delta in executed_regions if end <= event.target_start)
-                correction = replace(
-                    event,
-                    target_start=event.target_start + shift,
-                    target_end=event.target_end + shift,
-                    return_offset=event.return_offset + total_length_delta,
-                )
-                actions.append(HybridCorrectionStep("select", correction))
-                actions.append(HybridCorrectionStep("delete", correction))
-                actions.append(HybridCorrectionStep("prepare", correction))
-                actions.extend(self._timed_text(correction.correct_text, target, run_index, event_index + 20000 + correction_index))
-                actions.append(HybridCorrectionStep("restore", correction))
-                own_delta = len(correction.correct_text) - len(correction.expected_wrong_text)
-                executed_regions.append((event.target_start, event.target_end, own_delta))
-                total_length_delta += own_delta
-            else:  # pragma: no cover - defensive guard
-                raise HybridRunError(f"Unknown Hybrid plan event: {type(event)!r}")
-        return actions
-
-    def _timed_text(self, text: str, target: str, run_index: int, event_index: int) -> list[object]:
-        if not text:
-            return []
-        return apply_human_behaviour(
-            [TypeText(text)],
-            profile=self._profile,
-            wpm=self._config.words_per_minute,
-            typo_rate=0.0,
-            seed=_segment_seed(self._seed, f"{target}:{event_index}", run_index),
-            correction_policy="immediate",
-        )
+    def _render_run_plan(self, plan, run, target: str, run_index: int, *, boundary=False) -> list[object]:
+        return render_run_plan(plan, self._profile, self._config.words_per_minute,
+                               _segment_seed(self._seed, f"{target}:timing", run_index), boundary=boundary)
 
     def _run_focus_handoff(self) -> None:
         countdown = self._config.countdown_seconds
@@ -367,15 +323,15 @@ class HybridRunner:
         return f"Hybrid mode stopped near {target}. The document may be partially modified; inspect it and use Word's Undo (Ctrl+Z) manually if needed. {exc}"
 
 
-def run_to_actions(text: str):
-    from .actions import TypeText
-    return [TypeText(text)]
-
-
 def _segment_seed(seed: int | None, target: str, run_index: int) -> int | None:
     if seed is None:
         return None
     return zlib.crc32(f"{seed}:{target}:{run_index}".encode("utf-8"))
+
+
+def _ends_line(items, run_index):
+    # run_index is one-based, so it also indexes the next item.
+    return run_index == len(items) or items[run_index] is None or isinstance(items[run_index], HybridPageBreak)
 
 
 def _split_line_breaks(items):
@@ -394,7 +350,7 @@ def _materialize_images(plan: HybridDocumentPlan, directory: Path) -> dict[Hybri
     """Write each unique media payload once, without broad ZIP extraction."""
     paths: dict[HybridInlineImage, Path] = {}
     by_digest: dict[tuple[str, str], Path] = {}
-    for paragraph in _iter_plan_paragraphs(plan):
+    for _, paragraph in _iter_plan_paragraphs(plan):
         for item in paragraph.runs:
             if not isinstance(item, HybridInlineImage):
                 continue
@@ -413,17 +369,40 @@ def _materialize_images(plan: HybridDocumentPlan, directory: Path) -> dict[Hybri
 
 
 def _iter_plan_paragraphs(plan: HybridDocumentPlan):
-    for block in plan.blocks:
+    for index, block in enumerate(plan.blocks, 1):
         if isinstance(block, HybridParagraph):
-            yield block
+            yield f"paragraph {index}", block
         elif isinstance(block, HybridTable):
-            for row in block.rows:
-                for cell in row:
-                    yield from cell.paragraphs
+            for r, row in enumerate(block.rows, 1):
+                for c, cell in enumerate(row, 1):
+                    for paragraph in cell.paragraphs:
+                        yield f"table {index}, cell {r},{c}", paragraph
+
+
+def preview_timing(plan, *, profile, wpm, typo_rate, seed):
+    """Sum the same seeded pauses as live typing without loading an executor."""
+    seconds = 0.0
+    local = delayed = 0
+    for target, paragraph in _iter_plan_paragraphs(plan):
+        items = tuple(_split_line_breaks(paragraph.runs))
+        for index, run in enumerate(items, 1):
+            if not getattr(run, "text", ""):
+                continue
+            segment = build_hybrid_run_plan(
+                run.text, run_id=f"{target}, run {index}", profile=profile,
+                typo_rate=typo_rate, seed=_segment_seed(seed, target, index),
+            )
+            actions = render_run_plan(segment, profile, wpm, _segment_seed(seed, f"{target}:timing", index),
+                                      boundary=_ends_line(items, index))
+            seconds += sum(a.seconds for a in actions if isinstance(a, Pause))
+            local += sum(isinstance(e, LocalCorrection) for e in segment.events)
+            delayed += sum(isinstance(e, DelayedCorrection) for e in segment.events)
+    return seconds, local, delayed
 
 
 class _ResumeCheckedExecutor:
-    def __init__(self, delegate: ActionExecutor, adapter: HybridWordAdapter, context, focus: WordFocusGuard, resume_check, lease, run, window_check=None) -> None:
+    def __init__(self, delegate: ActionExecutor, adapter: HybridWordAdapter, context, focus: WordFocusGuard,
+                 resume_check, lease, run, window_check=None, *, batch=True) -> None:
         self._delegate = delegate
         self._adapter = adapter
         self._context = context
@@ -433,6 +412,7 @@ class _ResumeCheckedExecutor:
         self._run = run
         self._selected_correction: DelayedCorrection | None = None
         self._window_check = window_check
+        self._batch = batch and window_check is not None and lease is not None
         self._pending = ""
 
     def flush(self) -> None:
@@ -440,10 +420,16 @@ class _ResumeCheckedExecutor:
             self._adapter.observe_batch(self._context, self._lease, self._pending)
             self._pending = ""
 
+    def _check_window(self):
+        if self._window_check is not None:
+            self._window_check()
+        elif self._lease is not None:
+            self._focus.ensure_word_foreground()
+
     def type_text(self, text: str) -> None:
         self._revalidate_if_needed()
-        if self._window_check is not None and self._lease is not None:
-            self._window_check()
+        self._check_window()
+        if self._batch:
             self._delegate.type_text(text)
             self._pending += text
             if len(self._pending) >= 16 or text in "\r\n\t":
@@ -460,6 +446,11 @@ class _ResumeCheckedExecutor:
     def press_key(self, key: str) -> None:
         self.flush()
         self._revalidate_if_needed()
+        if self._lease is not None and key.upper() == "BACKSPACE":
+            check = getattr(self._adapter, "check_trailing_backspace", None)
+            if check:
+                check(self._context, self._lease)
+        self._check_window()
         self._delegate.press_key(key)
         if self._lease is not None and key.upper() == "BACKSPACE":
             observe = getattr(self._adapter, "observe_trailing_backspace", None)
@@ -471,6 +462,7 @@ class _ResumeCheckedExecutor:
     def execute_hybrid_correction_step(self, step: HybridCorrectionStep) -> None:
         self.flush()
         self._revalidate_if_needed()
+        self._check_window()
         if self._lease is None:
             raise HybridRunError("Hybrid delayed correction requires an owned run lease.")
         if step.phase == "select":

@@ -43,14 +43,28 @@ def prepare_hybrid_source(source_path: Path) -> PreparedHybridSource:
     try:
         try:
             application = (_load_active_object())("Word.Application")
-            opened = application.Documents.Open(
-                str(source), ReadOnly=True, AddToRecentFiles=False, Visible=False
-            )
+            # Word may return an existing document from Open. Never SaveAs
+            # or close a window owned by the user, even for a dry run.
+            documents = application.Documents
+            for index in range(1, documents.Count + 1):
+                existing = documents.Item(index)
+                if existing.Path and Path(existing.FullName).resolve() == source:
+                    raise HybridWordError("The legacy source is already open. Close it before conversion.")
+            original_security = application.AutomationSecurity
+            try:
+                application.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+                opened = documents.Open(
+                    str(source), ReadOnly=True, AddToRecentFiles=False, Visible=False
+                )
+            finally:
+                application.AutomationSecurity = original_security
             # wdFormatXMLDocument: Word's OOXML .docx format.
             try:
                 opened.SaveAs2(str(target), FileFormat=12)
             except AttributeError:
                 opened.SaveAs(str(target), FileFormat=12)
+        except HybridWordError:
+            raise
         except Exception as exc:
             raise HybridWordError(
                 "Could not convert the legacy .doc source. Open Microsoft Word normally and retry."

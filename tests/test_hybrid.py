@@ -139,15 +139,20 @@ def test_legacy_doc_source_converts_read_only_and_cleans_up(tmp_path: Path, monk
             self.closed = True
 
     class FakeDocuments:
+        Count = 0
+
         def __init__(self) -> None:
             self.document = FakeDocument()
 
         def Open(self, path, **kwargs):
+            assert app.AutomationSecurity == 3
             assert kwargs == {"ReadOnly": True, "AddToRecentFiles": False, "Visible": False}
             assert path == str(source.resolve())
             return self.document
 
     class FakeApplication:
+        AutomationSecurity = 2
+
         def __init__(self) -> None:
             self.Documents = FakeDocuments()
 
@@ -161,9 +166,34 @@ def test_legacy_doc_source_converts_read_only_and_cleans_up(tmp_path: Path, monk
         assert prepared.path.is_file()
         assert source.read_bytes() == b"legacy"
         assert app.Documents.document.closed
+        assert app.AutomationSecurity == 2
     finally:
         prepared.cleanup()
     assert not prepared.path.exists()
+
+
+def test_legacy_source_never_takes_over_existing_window(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    source = tmp_path / "open.doc"
+    source.write_bytes(b"legacy")
+    current = SimpleNamespace(Path=str(tmp_path), FullName=str(source))
+    docs = SimpleNamespace(Count=1, Item=lambda index: current,
+                           Open=lambda *a, **kw: pytest.fail("attempted to reopen user document"))
+    app = SimpleNamespace(Documents=docs, AutomationSecurity=2)
+    monkeypatch.setattr(hybrid_source_module, "_load_active_object", lambda: lambda _: app)
+    with pytest.raises(hybrid_source_module.HybridWordError, match="already open"):
+        hybrid_source_module.prepare_hybrid_source(source)
+    assert app.AutomationSecurity == 2
+
+    docs.Count = 0
+    def fail_open(*args, **kwargs):
+        assert app.AutomationSecurity == 3
+        raise OSError("failed to open")
+
+    docs.Open = fail_open
+    with pytest.raises(hybrid_source_module.HybridWordError, match="Could not convert"):
+        hybrid_source_module.prepare_hybrid_source(source)
+    assert app.AutomationSecurity == 2
 
 
 def test_hybrid_parser_converts_docx_measurements_to_points(tmp_path: Path) -> None:
@@ -1499,8 +1529,8 @@ def test_hybrid_rejects_unsafe_navigation_actions_before_typing(monkeypatch: pyt
 
     monkeypatch.setattr(
         hybrid_runner_module,
-        "apply_human_behaviour",
-        lambda actions, **kwargs: [TypeText("x"), KeyPress("CTRL+SHIFT+LEFT")],
+        "render_run_plan",
+        lambda *args, **kwargs: [TypeText("x"), KeyPress("CTRL+SHIFT+LEFT")],
     )
     events: list[str] = []
     runner = HybridRunner(

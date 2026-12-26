@@ -976,6 +976,7 @@ class HybridWordAdapter:
             if not _word_text_matches(str(selection.Text), correction.expected_wrong_text):
                 raise HybridWordError("Hybrid correction selection text changed before deletion.")
             executor.press_key("BACKSPACE")
+            self._wait_for_deletion(context, start, end)
             lease.delete_span(correction.target_start, correction.target_end, correction.expected_wrong_text)
             self._reconcile_owned_text(context, lease)
         except HybridWordError:
@@ -1028,10 +1029,12 @@ class HybridWordAdapter:
         except Exception as exc:
             raise HybridWordError("Could not restore the hybrid correction caret.") from exc
 
+    @property
+    def allow_batching(self):
+        return self._sync_trace is None
+
     def batch_guard(self, context: HybridWordContext):
-        """Bind fast typing to this Word window. Fall back to strict sync if unavailable."""
-        if self._sync_trace is not None:
-            return None
+        """Bind both strict and batched typing to this Word window."""
         try:
             from win32gui import GetForegroundWindow
             handle = int(context.application.ActiveWindow.Hwnd)
@@ -1086,8 +1089,28 @@ class HybridWordAdapter:
             self._trace("typed-text-failed", lease=lease, selection=selection, error=exc, phase="typing")
             raise
 
+    def _wait_for_deletion(self, context, start, end):
+        """Word can consume SendInput asynchronously. Never repeat the key."""
+        deadline = time.monotonic() + 0.25
+        while True:
+            selection = self._selection(context)
+            if (int(selection.Start), int(selection.End)) != (start, end):
+                return
+            if time.monotonic() >= deadline:
+                raise HybridWordError("Word did not confirm Backspace before the timeout.")
+            time.sleep(0.01)
+
+    def check_trailing_backspace(self, context, lease):
+        selection = self._selection(context)
+        self._validate_context(context, selection)
+        if (not lease.rendered_text or lease.logical_offset != len(lease.rendered_text)
+                or int(selection.Start) != lease.logical_caret or int(selection.End) != lease.logical_caret):
+            raise HybridWordError("Hybrid stopped before Backspace because the caret or selection changed.")
+        self._validate_owned_text(context, selection, lease, strict_snapshot=True)
+
     def observe_trailing_backspace(self, context: HybridWordContext, lease: HybridRunLease) -> None:
         """Record an ordinary trailing Backspace after Word has processed it."""
+        self._wait_for_deletion(context, lease.logical_caret, lease.logical_caret)
         lease.record_backspace()
         self._reconcile_owned_text(context, lease)
 

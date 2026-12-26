@@ -73,7 +73,7 @@ def build_hybrid_run_plan(
 
     A delayed fix is scheduled only when a later word exists in this run.  Its
     final event is placed before the run boundary; otherwise the existing local
-    whole-word rewrite is used.  This guarantees the final rendered text equals
+    suffix rewrite is used.  This guarantees the final rendered text equals
     ``text`` and no correction needs to leave the active run.
     """
 
@@ -118,8 +118,7 @@ def build_hybrid_run_plan(
             )
         else:
             events.append(LocalCorrection(mutation.mutated_word, mutation.word))
-            # LocalCorrection types the wrong text, removes it, then types the
-            # source word; after it completes the logical stream is source text.
+            # After the local repair the stream contains the intended word.
             rendered_offset += len(mutation.word)
 
         due = [item for item in pending if item[0] == word_number]
@@ -139,10 +138,9 @@ def build_hybrid_run_plan(
                 )
             )
 
-    # Defensive fallback for a malformed planner: never carry a pending target
-    # across a HybridRun boundary.
-    for _, correction in pending:
-        events.append(LocalCorrection(correction.expected_wrong_text, correction.correct_text))
+    if pending:
+        # Appending a local rewrite here would duplicate an already typed word.
+        raise RuntimeError("A delayed correction was scheduled beyond its run.")
 
     return HybridRunPlan(run_id=run_id, intended_text=text, events=tuple(events))
 
@@ -156,7 +154,9 @@ def _mutation_for_word(
     effective_rate = min(0.10, max(0.0, typo_rate) * profile.typo_rate_multiplier)
     if len(word) < 2 or rng.random() >= effective_rate:
         return None
-    return _choose_typo_mutation(word, rng)
+    mutation = _choose_typo_mutation(word, rng)
+    # Transposing two identical letters does not create a typo.
+    return mutation if mutation and mutation.mutated_word != word else None
 
 
 def _may_delay(word_number: int, total_words: int, profile: BehaviourProfile, rng: random.Random) -> bool:
