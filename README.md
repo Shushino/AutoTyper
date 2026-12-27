@@ -2,6 +2,10 @@
 
 [Download AutoTyper Studio for Windows](https://github.com/Shushino/AutoTyper/releases/latest) · [Studio guide](docs/studio.md)
 
+Studio 0.26.1 restores interrupted queues on launch.
+Click **Resume** to continue with the same files, settings and saved progress.
+See the [project overview and review guide](PROJECT_GUIDE.md) for architecture, tests and limitations.
+
 AutoType is a Windows-only Python project for controlled keyboard automation.
 
 ## Current Milestone

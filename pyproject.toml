@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autotype"
-version = "0.26.0"
-description = "Windows human-input document automation starter"
+version = "0.26.1"
+description = "Windows typing automation and background Office document playback"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["python-docx", "pywin32>=306; sys_platform == 'win32'"]

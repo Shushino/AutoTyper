@@ -13,11 +13,13 @@ from tkinter import filedialog, ttk
 
 from .background import Options, Package, Checkpoint
 from .office import FORMATS, adapter_for
+from .session import Session
 from .hybrid_timing import Personality
 
 
 class Control:
     def __init__(self):
+        self.session = None
         self.stopped = threading.Event()
         self.paused = threading.Event()
         self.start = time.monotonic()
@@ -94,7 +96,10 @@ def worker(events, control, source, output, options, dry, resume):
                 job.save(Path(folder) / ("verified" + extension))
             status = "Dry run verified"
         else:
-            job.save(output, before_publish=lambda: control.wait(0))
+            job.save(output, before_publish=lambda: control.wait(0),
+                     verified=control.session.publishing if control.session else None)
+            if control.session:
+                control.session.advance()
             status = "Saved and verified"
             try:
                 if json.loads(checkpoint.path.read_text(encoding="utf-8")) == checkpoint.state:
@@ -118,6 +123,7 @@ class Studio:
         self.pending = []
         self.history = []
         self.last_output = None
+        self.draft = False
         self.preset_file = Path(os.getenv("APPDATA", Path.home())) / "AutoTyper" / "studio-presets.json"
         try:
             self.presets = json.loads(self.preset_file.read_text(encoding="utf-8"))
@@ -129,6 +135,96 @@ class Studio:
                         if isinstance(v, dict) and isinstance(v.get("review", True), bool)}
         from .studio_view import build
         build(self, root)
+        self.session = Session(self.preset_file.with_name("studio-queue.json"))
+        if self.session.path.exists():
+            self.restore_queue()
+
+    def lock_recovery(self, locked):
+        for widget in self.inputs:
+            if widget is not self.start_button:
+                widget.state(["disabled" if locked else "!disabled"])
+        self.start_button.configure(text="Resume" if locked else "Start typing")
+
+    def restore_queue(self, *, continuing=False):
+        try:
+            self.session.acquire()
+            data = self.session.load()
+            jobs = [(Path(src), Path(dest)) for src, dest in data["jobs"]]
+            index = data["index"]
+            if index == len(jobs):
+                self.session.clear()
+                self.lock_recovery(False)
+                self.session.release()
+                return False
+            if set(data["values"]) != set(self.values):
+                raise ValueError("Saved typing settings are incompatible")
+            for key, value in data["values"].items():
+                self.values[key].set(value)
+            self.name.set(data["name"])
+            self.review.set(data["review"])
+            src, dest = jobs[index]
+            self.source.set(str(src))
+            self.output.set(str(dest))
+            self.batch = jobs[index+1:]
+            self.jobs.configure(text=f"Jobs ({len(jobs)-index})")
+            self.history = [f"Completed    {a.name} → {b}" for a,b in jobs[:index]]
+            if index:
+                self.last_output = jobs[index-1][1]
+                for button in self.results:
+                    button.state(["!disabled"])
+            checkpoint = dest.with_suffix(".atstate")
+            self.resume.set(data["manual"] or (data["active"] and checkpoint.exists()))
+            self.lock_recovery(True)
+            self.status.set(f"Ready to resume   ·   File {index+1} of {len(jobs)}")
+            detail = f"{index} completed   ·   {len(self.batch)} queued"
+            self.bar["value"] = 0
+            if self.resume.get():
+                state = json.loads(checkpoint.read_text(encoding="utf-8"))
+                count = state["completed"]
+                total = state.get("total", 0)
+                detail += f"   ·   {count} of {total} segments saved" if total else f"   ·   Saved segments: {count}"
+                if total:
+                    self.bar["value"] = count / total
+            self.info.set(detail)
+            if not continuing:
+                self.session.release()
+            return True
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            self.session.release()
+            self.info.set(f"Could not restore queue. {exc}")
+            return False
+
+    def start_or_resume(self):
+        if self.control:
+            return
+        if self.session.path.exists():
+            if not self.restore_queue(continuing=True):
+                return
+            self.start(False, continuing=True)
+        else:
+            self.start(False)
+
+    def forget_queue(self, window):
+        from tkinter.messagebox import askyesno
+        if self.control or not askyesno("Forget saved queue?",
+                "Remove the saved queue? Documents and individual checkpoint files will remain.",
+                parent=window):
+            return
+        try:
+            self.session.acquire()
+            self.session.clear()
+        except (ValueError, OSError) as exc:
+            self.info.set(str(exc))
+            return
+        finally:
+            self.session.release()
+        self.lock_recovery(False)
+        self.draft = False
+        self.resume.set(False)
+        self.clear_batch()
+        self.status.set("Ready")
+        self.info.set("Queue forgotten. Individual checkpoints are still available.")
+        window.destroy()
 
     def clear_batch(self, *_):
         if getattr(self, "switching", False):
@@ -156,6 +252,10 @@ class Studio:
         for src, dest in (self.pending if self.control else self.batch):
             listing.insert("end", f"Queued    {src.name}   →   {dest}")
         if not self.control:
+            if self.session.path.exists():
+                ttk.Button(window, text="Forget saved queue",
+                           command=lambda: self.forget_queue(window)).pack()
+                return
             ttk.Button(window, text="Clear queued files",
                        command=lambda: (self.clear_batch(), window.destroy())).pack()
 
@@ -166,6 +266,7 @@ class Studio:
             self.select_files(paths)
 
     def select_files(self, paths):
+        self.draft = True
         items = [(src, src.with_name(src.stem + "_typed" + adapter_for(src).extension))
                  for src in map(Path, paths)]
         self.source.set(str(items[0][0]))
@@ -215,7 +316,7 @@ class Studio:
             if key in self.values:
                 self.values[key].set(value)
 
-    def start(self, dry):
+    def start(self, dry, continuing=False):
         if self.control:
             return
         try:
@@ -223,7 +324,7 @@ class Studio:
             if not self.source.get() or not self.output.get():
                 raise ValueError("Select an original and a new output path")
             items = [(Path(self.source.get()), Path(self.output.get())), *self.batch]
-            if len(items) > 1 and self.resume.get():
+            if len(items) > 1 and self.resume.get() and not continuing:
                 raise ValueError("Resume one file at a time")
             if len({out.resolve() for _, out in items}) != len(items):
                 raise ValueError("Two documents have the same output path")
@@ -233,12 +334,21 @@ class Studio:
                 if (not src.is_file() or out.exists() or not out.parent.is_dir()
                         or out.suffix.lower() != adapter_for(src).extension):
                     raise ValueError(f"Check original and destination for {src.name}")
-                if not self.resume.get() and out.with_suffix(".atstate").exists():
+                if (not self.resume.get() or out != items[0][1]) and out.with_suffix(".atstate").exists():
                     raise ValueError(f"Recovery file found for {src.name}. Resume it or change destination.")
-        except ValueError as exc:
+            if not dry and not continuing:
+                self.session.acquire()
+                if self.session.path.exists():
+                    raise ValueError("Resume or forget the saved queue in Jobs first.")
+                self.session.begin(items, {k: v.get() for k,v in self.values.items()},
+                                   self.review.get(), self.name.get(), self.resume.get())
+        except (ValueError, OSError) as exc:
+            self.session.release()
             self.info.set(str(exc))
             return
         self.pending = list(self.batch)
+        if not dry:
+            self.draft = False
         self.original_pair = items[0]
         self.dry = dry
         self.settings = options
@@ -246,6 +356,14 @@ class Studio:
 
     def launch(self):
         self.control = Control()
+        if not self.dry:
+            self.control.session = self.session
+            self.session.data["active"] = True
+            try:
+                self.session.write()
+            except OSError as exc:
+                self.events.put(("error", "Could not save queue", str(exc)))
+                return
         for widget in self.inputs:
             widget.state(["disabled"])
         self.pause.configure(state="normal", text="Pause")
@@ -278,6 +396,21 @@ class Studio:
             self.closing = True
             self.cancel()
         else:
+            if self.draft and self.source.get() and self.output.get() and not self.session.path.exists():
+                try:
+                    self.options()
+                    self.session.acquire()
+                    if self.session.path.exists():
+                        self.root.destroy()
+                        return
+                    self.session.begin([(Path(self.source.get()), Path(self.output.get())), *self.batch],
+                                       {k: v.get() for k,v in self.values.items()},
+                                       self.review.get(), self.name.get(), self.resume.get())
+                except (ValueError, OSError):
+                    # An unstarted draft should not prevent closing the window.
+                    pass
+                finally:
+                    self.session.release()
             self.root.destroy()
 
     def poll(self):
@@ -304,6 +437,7 @@ class Studio:
                         button.state(['!disabled'])
                 if kind == "done" and self.pending and not stopped:
                     src, dest = self.pending.pop(0)
+                    self.resume.set(False)
                     self.switching = True
                     self.source.set(str(src))
                     self.switching = False
@@ -323,6 +457,17 @@ class Studio:
                     widget.state(["!disabled"])
                 self.pause.configure(state="disabled")
                 self.stop.configure(state="disabled")
+                if not self.dry:
+                    if kind == "done" and not self.pending:
+                        try:
+                            self.session.clear()
+                        except OSError as exc:
+                            self.info.set(f"Saved, but could not remove queue record. {exc}")
+                        self.resume.set(False)
+                        self.lock_recovery(False)
+                    else:
+                        self.lock_recovery(True)
+                    self.session.release()
                 if self.closing:
                     self.root.destroy()
                     return
@@ -358,7 +503,7 @@ def check_files(files):
 def main(files=()):
     root = tk.Tk()
     ui = Studio(root)
-    if files:
+    if files and not ui.session.path.exists():
         ui.select_files(files)
     root.mainloop()
 

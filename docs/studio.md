@@ -10,11 +10,22 @@ Code 0 means all verified, 1 means validation failed and 2 indicates missing
 arguments or an unsupported extension. This check creates no destination file.
 The executable is unsigned. A SHA-256 checksum accompanies each build.
 
-To resume after a shutdown, pause and then stop the job. Wait for **Stopped**
-before shutting down. Keep the original, output location and .atstate file.
-After restarting, choose that same input and destination, restore the settings
-including seed and review pauses, select **Resume checkpoint** and start.
-Only the active file resumes. Re-add other queued documents manually.
+## Resume after restarting
+
+Close Studio and let it finish stopping before shutting down. Alternatively
+click **Stop** and wait for **Stopped**. After restarting, open the updated
+Studio and click **Resume**. Studio shows the current file, the number of
+remaining files and saved segment progress before it starts. Completed files
+are skipped. An unfinished segment starts again. Studio never starts typing
+automatically on launch.
+
+Keep the source files, output folders and .atstate file in place. Studio
+records the ordered paths, current position, typing settings, preset name and
+review option under `%APPDATA%/AutoTyper/studio-queue.json`. The journal contains
+paths and settings but no document text. It is removed after the queue finishes.
+Only one Studio window can run the queue at once. **Jobs → Forget saved queue**
+clears the journal without deleting documents or individual checkpoints.
+An unstarted selection is saved when you close Studio normally.
 
 To build locally on Windows, install `python -m pip install -e ".[build]"`
 and run `.\build-studio.ps1 -OutputDirectory "$env:TEMP\AutoTyper-release"`.
@@ -68,7 +79,7 @@ Foreground Word and keyboard modes do not use these adapters.
    text in progress. Use Pause, Resume or Stop inside the window.
 4. Wait for **Saved and verified**. **Open copy** and **Folder** use the
    most recent successful live result. Stopping or encountering an error halts
-   the queue. Resume an interrupted file individually.
+   the queue. Click **Resume** to continue.
 
 Studio never uses the desktop keyboard. DOCX playback runs independently of Word.
 For DOC, even a dry run needs desktop Word installed. Studio opens a temporary
@@ -101,8 +112,9 @@ profiles are in `%APPDATA%/AutoTyper/studio-presets.json`.
 ## Recovery and output
 
 Studio writes an `.atstate` file beside the destination after each completed
-text segment. Keep the original unchanged and choose the same output name,
-settings and seed. Select **Resume checkpoint**. The engine verifies the
+text segment. For an older checkpoint without a queue journal, keep the
+original unchanged and choose the same output name, settings and seed.
+Select **Resume checkpoint** for that single file. The engine verifies the
 source and settings, rebuilds the completed prefix without delays, checks
 its digest and starts at the first unfinished segment. A partial segment
 starts over. A checkpoint contains settings and hashes, not document text.

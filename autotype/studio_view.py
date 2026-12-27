@@ -123,7 +123,8 @@ def build(ui, root):
     ui.preview.pack(fill="both", expand=True)
     actions = tk.Frame(monitor, bg=white)
     actions.pack(fill="x", pady=(12, 0))
-    button(actions, "Start typing", lambda: ui.start(False), True).pack(side="left")
+    ui.start_button = button(actions, "Start typing", ui.start_or_resume, True)
+    ui.start_button.pack(side="left")
     button(actions, "Dry run", lambda: ui.start(True)).pack(side="left", padx=6)
     ui.stop = ttk.Button(actions, text="Stop", command=ui.cancel, state="disabled")
     ui.stop.pack(side="right")
@@ -132,6 +133,8 @@ def build(ui, root):
 
     def source_changed(*_):
         ui.clear_batch()
+        if not ui.control and not getattr(ui, "switching", False):
+            ui.draft = True
         suffix = Path(ui.source.get()).suffix.lower()
         badge.configure(text={".doc": "Word", ".ppt": "PowerPoint", ".xls": "Excel"}.get(
             suffix.removesuffix("x"), "Word   /   PowerPoint   /   Excel"))

@@ -229,7 +229,7 @@ class Package:
                 if a != b:
                     raise ValueError(f"Verification failed for {name}")
 
-    def save(self, output, *, before_publish=None):
+    def save(self, output, *, before_publish=None, verified=None):
         output = Path(output).resolve()
         if output.suffix.lower() != self.adapter.extension or output.exists():
             raise ValueError(f"Choose a new {self.adapter.extension} output path")
@@ -244,6 +244,8 @@ class Package:
                     data = _xml(self.parts[name]) if name in self.parts else original.read(entry)
                     dest.writestr(entry, data)
             self.verify(candidate)
+            if verified:
+                verified(candidate)
             # Atomically publish without replacing an existing file.
             _publish(candidate, output, before_publish)
 
@@ -338,7 +340,7 @@ class Checkpoint:
         return dict(version=2, source=package.digest, options=asdict(options))
 
     def create(self, package, options):
-        self.state = dict(self.identity(package, options), completed=0, prefix="")
+        self.state = dict(self.identity(package, options), completed=0, prefix="", total=len(package.runs))
         self._write(new=True)
 
     def load(self, package, options):
