@@ -4,6 +4,41 @@ from __future__ import annotations
 
 import ctypes
 import os
+from ctypes import wintypes as w
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _apis():
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user.GetForegroundWindow.argtypes = []
+    user.GetForegroundWindow.restype = w.HWND
+    user.GetWindowThreadProcessId.argtypes = [w.HWND, w.LPDWORD]
+    user.GetWindowThreadProcessId.restype = w.DWORD
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, w.LPDWORD]
+    kernel.QueryFullProcessImageNameW.restype = w.BOOL
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.CloseHandle.restype = w.BOOL
+    return user, kernel
+
+
+class KeyboardGuard:
+    owner = None
+
+    def check(self):
+        user, _ = _apis()
+        hwnd = user.GetForegroundWindow()
+        pid = w.DWORD()
+        if not hwnd or not user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or not pid.value:
+            raise FocusError("Cannot identify the foreground window. Typing stopped.")
+        if self.owner is None:
+            self.owner = hwnd, pid.value
+        elif self.owner != (hwnd, pid.value):
+            raise FocusError("The foreground window changed. Typing stopped.")
+
 
 
 class FocusError(RuntimeError):
@@ -22,7 +57,7 @@ class WordFocusGuard:
 def _is_word_foreground() -> bool:
     if os.name != "nt":
         return False
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32, kernel32 = _apis()
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return False
@@ -30,7 +65,6 @@ def _is_word_foreground() -> bool:
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
     if not process_id.value:
         return False
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handle = kernel32.OpenProcess(0x1000, False, process_id.value)
     if not handle:
         return False

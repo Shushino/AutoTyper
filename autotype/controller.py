@@ -61,62 +61,35 @@ class RunController:
         return self._config
 
     def toggle_pause(self) -> None:
-        if self.state == RunState.RUNNING:
-            self.request_pause()
-        elif self.state == RunState.PAUSED:
-            self.request_resume()
+        self._transition(None, {RunState.RUNNING, RunState.PAUSED})
 
     def request_pause(self) -> None:
-        if self.state != RunState.RUNNING:
-            return
-        self._transition(RunState.PAUSED, allowed_from={RunState.RUNNING})
-        self._run_gate.clear()
+        self._transition(RunState.PAUSED, {RunState.RUNNING})
 
     def request_resume(self) -> None:
-        if self.state != RunState.PAUSED:
-            return
-        self._run_gate.set()
-        self._transition(RunState.RUNNING, allowed_from={RunState.PAUSED})
+        self._transition(RunState.RUNNING, {RunState.PAUSED})
 
     def request_stop(self) -> None:
-        self._stop_event.set()
-        self._run_gate.set()
-        current = self.state
-        if current == RunState.IDLE or current == RunState.STOPPED:
-            return
-        if current != RunState.IDLE:
-            self._transition(RunState.STOPPED, allowed_from={RunState.COUNTDOWN, RunState.RUNNING, RunState.PAUSED})
+        self._transition(RunState.STOPPED, {RunState.COUNTDOWN, RunState.RUNNING, RunState.PAUSED})
 
     def reset(self) -> None:
         with self._state_lock:
             if self._state != RunState.STOPPED:
                 raise RuntimeError("reset() is only allowed after STOPPED")
             self._state = RunState.IDLE
-        self._stop_event.clear()
-        self._run_gate.set()
+            self._stop_event.clear()
+            self._run_gate.set()
 
     def run(self, actions: Iterable[Action | object], countdown_seconds: float | None = None) -> RunResult:
-        if self.state != RunState.IDLE:
-            raise RuntimeError("run() requires the controller to be IDLE")
-
-        self._stop_event.clear()
-        self._run_gate.set()
-
         executed_actions = 0
         typed_characters = 0
         countdown = self._config.countdown_seconds if countdown_seconds is None else countdown_seconds
-
+        initial = RunState.COUNTDOWN if countdown > 0 else RunState.RUNNING
+        if not self._transition(initial, {RunState.IDLE}):
+            raise RuntimeError("run() requires the controller to be IDLE")
         if countdown > 0:
-            self._transition(RunState.COUNTDOWN, allowed_from={RunState.IDLE})
-            if not self._countdown(countdown):
-                return RunResult(state=self.state, actions_executed=executed_actions, characters_typed=typed_characters)
-
-        if self._stop_event.is_set():
-            if self.state != RunState.STOPPED:
-                self._transition(RunState.STOPPED, allowed_from={RunState.COUNTDOWN})
-            return RunResult(state=self.state, actions_executed=executed_actions, characters_typed=typed_characters)
-
-        self._transition(RunState.RUNNING, allowed_from={RunState.IDLE, RunState.COUNTDOWN})
+            if not self._countdown(countdown) or not self._transition(RunState.RUNNING, {RunState.COUNTDOWN}):
+                return RunResult(self.state, 0, 0)
 
         for action in actions:
             if self._stop_event.is_set():
@@ -141,11 +114,7 @@ class RunController:
 
             executed_actions += 1
 
-        if self._stop_event.is_set():
-            if self.state != RunState.STOPPED:
-                self._transition(RunState.STOPPED, allowed_from={RunState.RUNNING})
-        else:
-            self._transition(RunState.IDLE, allowed_from={RunState.RUNNING})
+        self._transition(RunState.IDLE, {RunState.RUNNING, RunState.PAUSED})
 
         return RunResult(state=self.state, actions_executed=executed_actions, characters_typed=typed_characters)
 
@@ -216,13 +185,21 @@ class RunController:
             self._run_gate.wait(timeout=self._config.poll_interval_seconds)
         return not self._stop_event.is_set()
 
-    def _transition(self, new_state: RunState, allowed_from: set[RunState]) -> None:
+    def _transition(self, new_state: RunState | None, allowed_from: set[RunState]) -> bool:
         with self._state_lock:
             if self._state not in allowed_from:
-                raise RuntimeError(f"Invalid transition: {self._state.name} -> {new_state.name}")
+                return False
+            if new_state is None:
+                new_state = RunState.PAUSED if self._state == RunState.RUNNING else RunState.RUNNING
             self._state = new_state
-
+            if new_state == RunState.STOPPED:
+                self._stop_event.set()
+            if new_state == RunState.PAUSED:
+                self._run_gate.clear()
+            else:
+                self._run_gate.set()
         self._emit_status(new_state, _friendly_state_message(new_state))
+        return True
 
     def _emit_status(self, state: RunState, message: str) -> None:
         if self._status_callback is not None:

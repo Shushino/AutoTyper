@@ -144,12 +144,17 @@ class HybridRunLease:
     observed_word_text: str = ""
 
     def __post_init__(self) -> None:
+        if self.word_boundaries is None:
+            self.word_boundaries = [self.run_start]
+            for char in self.rendered_text:
+                self.word_boundaries.append(self.word_boundaries[-1] + _width(char))
         if self.logical_offset is None:
-            self.logical_offset = self.logical_caret - self.run_start
+            try:
+                self.logical_offset = self.word_boundaries.index(self.logical_caret)
+            except ValueError as exc:
+                raise HybridWordError("Hybrid caret is not on a Word text boundary.") from exc
         if not 0 <= self.logical_offset <= len(self.rendered_text):
             raise HybridWordError("Hybrid lease logical caret is outside the owned text.")
-        if self.word_boundaries is None:
-            self.word_boundaries = [self.run_start + index for index in range(len(self.rendered_text) + 1)]
         if len(self.word_boundaries) != len(self.rendered_text) + 1:
             raise HybridWordError("Hybrid lease Word-boundary map is inconsistent with the owned text.")
         defined = [position for position in self.word_boundaries if position is not None]
@@ -172,7 +177,7 @@ class HybridRunLease:
         offset = self.logical_offset
         before_word_caret = self.word_position(offset)
         if observed_caret is None:
-            observed_caret = before_word_caret + 1
+            observed_caret = before_word_caret + _width(character)
         if observed_caret < before_word_caret:
             raise HybridWordError("Hybrid Word caret moved backwards while typing.")
         physical_delta = observed_caret - before_word_caret
@@ -1039,6 +1044,8 @@ class HybridWordAdapter:
             from win32gui import GetForegroundWindow
             handle = int(context.application.ActiveWindow.Hwnd)
         except (ImportError, AttributeError, TypeError, ValueError):
+            if hasattr(context.application, "_oleobj_"):
+                raise HybridWordError("Cannot identify the destination Word window.")
             return None
 
         def check():
@@ -1055,7 +1062,7 @@ class HybridWordAdapter:
             caret = int(selection.Start)
             if caret >= lease.logical_caret or time.monotonic() >= deadline:
                 break
-            if int(selection.End) != caret or caret < lease.logical_caret - len(text):
+            if int(selection.End) != caret or caret < lease.logical_caret - sum(map(_width, text)):
                 break
             time.sleep(0.01)
         self._reconcile_owned_text(context, lease)
@@ -1190,6 +1197,10 @@ class HybridWordAdapter:
             raise HybridWordError("The active Word document changed during hybrid typing.")
         selected_document = selection.Document
         if selected_document is not context.document:
+            if hasattr(context.document, "_oleobj_"):
+                if selected_document._oleobj_ != context.document._oleobj_:
+                    raise HybridWordError("The active Word document changed during hybrid typing.")
+                return selection
             selected_name = getattr(selected_document, "FullName", getattr(selected_document, "Name", None))
             expected_name = getattr(context.document, "FullName", getattr(context.document, "Name", None))
             if selected_name != expected_name:
@@ -1347,6 +1358,10 @@ def _normalize_word_text(text: str) -> str:
     return text.replace("\r\n", "\r").replace("\n", "\r")
 
 
+def _width(char: str) -> int:
+    return 2 if ord(char) > 0xFFFF else 1
+
+
 def _word_units(text: str) -> list[tuple[str, int]]:
     """Return normalized comparison units and their physical character widths."""
     units: list[tuple[str, int]] = []
@@ -1359,7 +1374,7 @@ def _word_units(text: str) -> list[tuple[str, int]]:
             units.append(("\r", 1))
             index += 1
         else:
-            units.append((text[index], 1))
+            units.append((text[index], _width(text[index])))
             index += 1
     return units
 

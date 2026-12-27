@@ -55,6 +55,9 @@ class _ImageCatalog:
         try:
             with zipfile.ZipFile(source) as archive:
                 rels_name = "word/_rels/document.xml.rels"
+                names = set(archive.namelist())
+                if rels_name not in names:
+                    return
                 root = ET.fromstring(archive.read(rels_name))
                 for relationship in root.findall(f"{{{_REL_NS}}}Relationship"):
                     rid = relationship.get("Id")
@@ -70,7 +73,7 @@ class _ImageCatalog:
                     )
                     if not member.startswith("word/") or ".." in member.split("/"):
                         continue
-                    if member not in archive.namelist():
+                    if member not in names:
                         continue
                     info = archive.getinfo(member)
                     if info.file_size > _MAX_IMAGE_BYTES:
@@ -204,7 +207,10 @@ def load_hybrid_plan(path: Path) -> HybridDocumentPlan:
     if source.suffix.lower() != ".docx":
         raise HybridInputError("Hybrid mode accepts an existing .docx file only; TXT and plain text are unsupported.")
     try:
-        document = Document(BytesIO(source.read_bytes()))
+        from .storage import check_archive
+        with zipfile.ZipFile(source) as archive:
+            check_archive(archive)
+        document = Document(str(source))
     except Exception as exc:
         raise HybridInputError(f"Could not read hybrid DOCX input: {source}") from exc
 

@@ -39,7 +39,6 @@ def prepare_hybrid_source(source_path: Path) -> PreparedHybridSource:
         raise HybridWordError("Legacy .doc Hybrid input requires Windows and an already-running Microsoft Word.")
     temporary_directory = TemporaryDirectory(prefix="autotype-legacy-")
     target = Path(temporary_directory.name) / "converted.docx"
-    opened = None
     try:
         try:
             application = (_load_active_object())("Word.Application")
@@ -50,31 +49,24 @@ def prepare_hybrid_source(source_path: Path) -> PreparedHybridSource:
                 existing = documents.Item(index)
                 if existing.Path and Path(existing.FullName).resolve() == source:
                     raise HybridWordError("The legacy source is already open. Close it before conversion.")
-            original_security = application.AutomationSecurity
-            try:
-                application.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
-                opened = documents.Open(
-                    str(source), ReadOnly=True, AddToRecentFiles=False, Visible=False
-                )
-            finally:
-                application.AutomationSecurity = original_security
-            # wdFormatXMLDocument: Word's OOXML .docx format.
-            try:
-                opened.SaveAs2(str(target), FileFormat=12)
-            except AttributeError:
-                opened.SaveAs(str(target), FileFormat=12)
+            import shutil
+            from .office_legacy import cleanup, configure
+            snapshot = target.with_name("snapshot.doc")
+            shutil.copyfile(source, snapshot)
+            with cleanup() as defer:
+                configure(defer, application, AutomationSecurity=3, DisplayAlerts=0)
+                opened = documents.Open(str(snapshot), ReadOnly=True, AddToRecentFiles=False,
+                                        Visible=False, PasswordDocument="")
+                defer(opened.Close, SaveChanges=0)
+                if opened.HasVBProject:
+                    raise HybridWordError("Macro-enabled documents are unsupported")
+                opened.SaveAs2(str(target), FileFormat=12, AddToRecentFiles=False)
         except HybridWordError:
             raise
         except Exception as exc:
             raise HybridWordError(
                 "Could not convert the legacy .doc source. Open Microsoft Word normally and retry."
             ) from exc
-        finally:
-            if opened is not None:
-                try:
-                    opened.Close(SaveChanges=0)
-                except Exception:
-                    pass
         if not target.is_file():
             raise HybridWordError("Microsoft Word did not produce a temporary .docx conversion.")
         return PreparedHybridSource(source, target, temporary_directory)

@@ -170,15 +170,30 @@ class WindowsExecutor:
         modifiers = [_resolve_modifier_key(part) for part in parts[:-1]]
         main_key = _resolve_vk(parts[-1])
 
-        for modifier in modifiers:
-            self._send_input(INPUT_KEYBOARD, modifier, 0, 0)
+        pressed = []
+        primary = None
         try:
+            for modifier in modifiers:
+                self._send_input(INPUT_KEYBOARD, modifier, 0, 0)
+                pressed.append(modifier)
             self._send_vk(main_key)
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
-            for modifier in reversed(modifiers):
-                self._send_input(INPUT_KEYBOARD, modifier, 0, KEYEVENTF_KEYUP)
+            cleanup = None
+            for modifier in reversed(pressed):
+                try:
+                    self._send_input(INPUT_KEYBOARD, modifier, 0, KEYEVENTF_KEYUP)
+                except OSError as exc:
+                    cleanup = cleanup or exc
+            if cleanup and primary is None:
+                raise cleanup
 
     def _send_input(self, input_type: int, vk: int, scan: int, flags: int) -> None:
+        guard = getattr(self, "input_guard", None)
+        if guard and not flags & KEYEVENTF_KEYUP:
+            guard()
         input_event = INPUT(
             type=input_type,
             u=INPUTUNION(
@@ -207,7 +222,7 @@ def _resolve_vk(key: str) -> int:
     normalized = key.strip().upper()
     if normalized in _VK_MAP:
         return _VK_MAP[normalized]
-    if len(normalized) == 1:
+    if len(normalized) == 1 and normalized.isascii() and normalized.isalnum():
         return ord(normalized)
     if normalized.startswith("F") and normalized[1:].isdigit():
         number = int(normalized[1:])

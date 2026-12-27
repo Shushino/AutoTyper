@@ -13,6 +13,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from zipfile import ZipFile, BadZipFile
+from .storage import check_archive, replace_state
 
 from .office import adapter_for
 from lxml import etree as ET
@@ -113,22 +114,21 @@ def _convert_doc(source):
             word = DispatchEx("Word.Application")
             if word.Visible or word.Documents.Count:
                 raise ValueError("Could not isolate Word for DOC conversion")
-            try:
+            from .office_legacy import cleanup
+            with cleanup() as defer:
+                defer(word.Quit, SaveChanges=0)
                 word.AutomationSecurity = 3
                 word.DisplayAlerts = 0
                 doc = word.Documents.Open(str(snapshot), ReadOnly=True, Visible=False,
                                           AddToRecentFiles=False, PasswordDocument="")
-                try:
-                    if doc.HasVBProject:
-                        raise ValueError("Macro-enabled documents are unsupported")
-                    doc.SaveAs2(str(converted), FileFormat=12, AddToRecentFiles=False)
-                finally:
-                    doc.Close(SaveChanges=0)
-            finally:
-                word.Quit(SaveChanges=0)
+                defer(doc.Close, SaveChanges=0)
+                if doc.HasVBProject:
+                    raise ValueError("Macro-enabled documents are unsupported")
+                doc.SaveAs2(str(converted), FileFormat=12, AddToRecentFiles=False)
         except pythoncom.com_error as exc:
             raise ValueError("Word could not convert the legacy DOC. Check Word and the input file.") from exc
         finally:
+            doc = word = None
             pythoncom.CoUninitialize()
         return converted.read_bytes()
 
@@ -175,10 +175,11 @@ class Package:
             from .office_legacy import convert
             self._archive = BytesIO(convert(self.source))
         with ZipFile(self._archive) as archive:
+            check_archive(archive)
             names = dict.fromkeys(archive.namelist())
             if self.adapter.main not in names or len(names) != len(archive.infolist()):
                 raise ValueError("Missing main document or duplicate package entries")
-            if any(n.lower().endswith("vbaproject.bin") or n.startswith("_xmlsignatures/") for n in names):
+            if any(n.lower().endswith("vbaproject.bin") or n.lower().startswith("_xmlsignatures/") for n in names):
                 raise ValueError("Signed and macro-enabled packages are unsupported")
 
             def read(name, *, editable=True):
@@ -220,6 +221,8 @@ class Package:
 
     def verify(self, path):
         with ZipFile(self._archive) as original, ZipFile(path) as output:
+            check_archive(original)
+            check_archive(output)
             if original.namelist() != output.namelist():
                 raise ValueError("Package inventory mismatch")
             for name in original.namelist():
@@ -239,6 +242,7 @@ class Package:
         with tempfile.TemporaryDirectory(dir=output.parent) as folder:
             candidate = Path(folder) / ("result" + self.adapter.extension)
             with ZipFile(self._archive) as original, ZipFile(candidate, "w") as dest:
+                check_archive(original)
                 for entry in original.infolist():
                     name = entry.filename
                     data = _xml(self.parts[name]) if name in self.parts else original.read(entry)
@@ -330,7 +334,8 @@ def _publish(candidate, output, before_publish=None):
 class Checkpoint:
     """Atomic, text-free autosave at completed text-node boundaries."""
 
-    def __init__(self, path):
+    def __init__(self, path, on_create=None):
+        self.on_create = on_create
         self.path = Path(path).resolve()
         if self.path.suffix.lower() != ".atstate":
             raise ValueError("Checkpoint files must end in .atstate")
@@ -342,6 +347,8 @@ class Checkpoint:
     def create(self, package, options):
         self.state = dict(self.identity(package, options), completed=0, prefix="", total=len(package.runs))
         self._write(new=True)
+        if self.on_create:
+            self.on_create()
 
     def load(self, package, options):
         self.state = json.loads(self.path.read_text(encoding="utf-8"))
@@ -361,7 +368,7 @@ class Checkpoint:
             if new:
                 _publish(tmp, self.path)
             else:
-                os.replace(tmp, self.path)
+                replace_state(tmp, self.path)
 
     def commit(self, result, digest):
         self.state.update(completed=result.completed, prefix=digest)

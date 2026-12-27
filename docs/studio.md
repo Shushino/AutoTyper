@@ -1,5 +1,7 @@
 # AutoTyper Studio
 
+See [compatibility and release checks](compatibility.md) for measured results and limitations.
+
 ## Windows release
 
 Download **AutoTyperStudio.exe** from [GitHub Releases](https://github.com/Shushino/AutoTyper/releases).

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+import queue
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ _HHOOK = ctypes.c_void_p
 _WPARAM = wintypes.WPARAM
 _LPARAM = wintypes.LPARAM
 _LRESULT = ctypes.c_ssize_t
-_HOOKPROC = ctypes.WINFUNCTYPE(_LRESULT, ctypes.c_int, _WPARAM, _LPARAM)
+_HOOKPROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(_LRESULT, ctypes.c_int, _WPARAM, _LPARAM)
 
 
 def _resolve_vk(key: str) -> int:
@@ -121,7 +122,7 @@ class _KBDLLHOOKSTRUCT(ctypes.Structure):
 
 
 class WindowsSuppressingHotkeyMonitor:
-    """Hybrid-only hotkey monitor that consumes its control keys."""
+    """Foreground hotkey monitor that consumes its control keys."""
 
     def __init__(
         self,
@@ -152,7 +153,8 @@ class WindowsSuppressingHotkeyMonitor:
         self._error_code: int | None = None
         self._pause_down = False
         self._stop_down = False
-        self._modifiers: set[str] = set()
+        self._worker = None
+        self._modifiers: set[int] = set()
         self._consumed_keys: set[int] = set()
 
     def start(self) -> None:
@@ -166,6 +168,9 @@ class WindowsSuppressingHotkeyMonitor:
         self._error_code = None
         self._pause_down = False
         self._stop_down = False
+        self._commands = queue.SimpleQueue()
+        self._worker = threading.Thread(target=self._dispatch, daemon=True)
+        self._worker.start()
         self._modifiers.clear()
         self._consumed_keys.clear()
         self._thread = threading.Thread(target=self._run, name="autotype-hybrid-hotkeys", daemon=True)
@@ -193,10 +198,22 @@ class WindowsSuppressingHotkeyMonitor:
                 pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        if self._worker:
+            self._commands.put(None)
+            self._worker.join(timeout=2)
+            self._worker = None
         self._thread = None
         self._thread_id = None
         self._hook = None
         self._callback = None
+
+    def _dispatch(self):
+        while (command := self._commands.get()) is not None:
+            try:
+                command()
+            except Exception:
+                self.controller.request_stop()
+                return
 
     def _run(self) -> None:
         user32 = None
@@ -214,8 +231,9 @@ class WindowsSuppressingHotkeyMonitor:
 
             self._callback = callback
             self._hook = self._install_hook(user32, callback)
-            self._ready.set()
             message = wintypes.MSG()
+            user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
+            self._ready.set()
             while not self._stop_event.is_set():
                 result = user32.GetMessageW(ctypes.byref(message), None, 0, 0)
                 if result <= 0:
@@ -224,6 +242,8 @@ class WindowsSuppressingHotkeyMonitor:
             self._error = exc
             self._ready.set()
         finally:
+            if self._hook and not self._stop_event.is_set():
+                self._commands.put(self.controller.request_stop)
             if self._hook and user32 is not None:
                 user32.UnhookWindowsHookEx(self._hook)
             self._hook = None
@@ -248,22 +268,32 @@ class WindowsSuppressingHotkeyMonitor:
                 modifier = MODIFIER_EVENT_VK.get(key)
                 if modifier:
                     if is_down:
-                        self._modifiers.add(modifier)
+                        self._modifiers.add(key)
                     else:
-                        self._modifiers.discard(modifier)
-                if is_down and key in {self._pause_binding.vk, self._stop_binding.vk}:
-                    active = frozenset(self._modifiers)
-                    if active == self._pause_binding.modifiers and key == self._pause_binding.vk and key not in self._consumed_keys:
-                        self.controller.toggle_pause()
-                        self._consumed_keys.add(key)
-                        return 1
-                    if active == self._stop_binding.modifiers and key == self._stop_binding.vk and key not in self._consumed_keys:
-                        self.controller.request_stop()
-                        self._consumed_keys.add(key)
-                        return 1
-                elif not is_down and key in self._consumed_keys:
-                    self._consumed_keys.remove(key)
+                        self._modifiers.discard(key)
+                if key in self._consumed_keys:
+                    if not is_down:
+                        self._consumed_keys.remove(key)
                     return 1
+                # Ctrl+Break is reported as VK_CANCEL on some keyboards.
+                vk = 0x13 if key == 3 else key
+                if is_down and vk in {self._pause_vk, self._stop_vk}:
+                    if hasattr(user32, "GetAsyncKeyState"):
+                        active = {name for name, code in MODIFIER_VK.items()
+                                  if user32.GetAsyncKeyState(code) & 0x8000}
+                    else:
+                        active = {MODIFIER_EVENT_VK[k] for k in self._modifiers}
+                    if key == 3:
+                        active.add("CTRL")
+                    for binding, command in ((self._pause_binding, self.controller.toggle_pause),
+                                             (self._stop_binding, self.controller.request_stop)):
+                        if active == binding.modifiers and vk == binding.vk:
+                            if self._worker:
+                                self._commands.put(command)
+                            else:
+                                command()
+                            self._consumed_keys.add(key)
+                            return 1
         return int(user32.CallNextHookEx(self._hook, code, message, data))
 
 
@@ -280,3 +310,9 @@ def _configure_win32_api(user32) -> None:
     user32.GetMessageW.restype = ctypes.c_int
     user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, _WPARAM, _LPARAM]
     user32.PostThreadMessageW.restype = wintypes.BOOL
+
+    if hasattr(user32, "PeekMessageW"):
+        user32.PeekMessageW.argtypes = [*user32.GetMessageW.argtypes, wintypes.UINT]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = ctypes.c_short

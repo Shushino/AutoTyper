@@ -81,6 +81,7 @@ def test_hybrid_number_gallery_start_at_snapshots_and_restores() -> None:
     wd_number_gallery = 2
     application = win32com.client.DispatchEx("Word.Application")
     application.Visible = False
+    document = original_start = None
     try:
         document = application.Documents.Add()
         template = application.ListGalleries(wd_number_gallery).ListTemplates(1)
@@ -111,6 +112,15 @@ def test_hybrid_number_gallery_start_at_snapshots_and_restores() -> None:
         assert int(document.Paragraphs(5).Range.ListFormat.ListValue) == 1
         assert [int(document.Paragraphs(i).Range.ListFormat.ListValue) for i in (1, 2, 3)] == [7, 3, 5]
 
-        document.Close(SaveChanges=0)
     finally:
-        application.Quit()
+        try:
+            if original_start is not None:
+                level.StartAt = original_start
+        finally:
+            first = level = template = None
+            try:
+                if document is not None:
+                    document.Close(SaveChanges=0)
+            finally:
+                document = None
+                application.Quit(SaveChanges=0)

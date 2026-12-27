@@ -13,7 +13,7 @@ from tkinter import filedialog, ttk
 
 from .background import Options, Package, Checkpoint
 from .office import FORMATS, adapter_for
-from .session import Session
+from .session import Session, digest
 from .hybrid_timing import Personality
 
 
@@ -46,7 +46,7 @@ def worker(events, control, source, output, options, dry, resume):
         extension = adapter_for(source).extension
         if output.exists() or output.suffix.lower() != extension or not output.parent.is_dir():
             raise ValueError(f"Choose a new {extension} in an existing folder")
-        checkpoint = Checkpoint(output.with_suffix(".atstate"))
+        checkpoint = Checkpoint(output.with_suffix(".atstate"), control.session.started if control.session else None)
         if not resume and checkpoint.path.exists():
             raise ValueError("Checkpoint exists. Select Resume checkpoint or choose another output.")
         job = Package(source)
@@ -96,8 +96,13 @@ def worker(events, control, source, output, options, dry, resume):
                 job.save(Path(folder) / ("verified" + extension))
             status = "Dry run verified"
         else:
+            def publishing(candidate):
+                if json.loads(checkpoint.path.read_text(encoding="utf-8")) != checkpoint.state:
+                    raise ValueError("Checkpoint changed before publication")
+                control.session.publishing(candidate, digest(checkpoint.path))
+
             job.save(output, before_publish=lambda: control.wait(0),
-                     verified=control.session.publishing if control.session else None)
+                     verified=publishing if control.session else None)
             if control.session:
                 control.session.advance()
             status = "Saved and verified"
@@ -173,24 +178,39 @@ class Studio:
                 for button in self.results:
                     button.state(["!disabled"])
             checkpoint = dest.with_suffix(".atstate")
-            self.resume.set(data["manual"] or (data["active"] and checkpoint.exists()))
-            self.lock_recovery(True)
+            if data.get("draft"):
+                self.draft = True
+                self.resume.set(data["manual"])
+                self.lock_recovery(False)
+                self.session.clear()
+                self.session.release()
+                self.status.set("Draft restored")
+                return False
+            self.draft = False
+            self.resume.set(data["manual"] or data["active"] or checkpoint.exists())
             self.status.set(f"Ready to resume   ·   File {index+1} of {len(jobs)}")
             detail = f"{index} completed   ·   {len(self.batch)} queued"
             self.bar["value"] = 0
             if self.resume.get():
                 state = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if not isinstance(state, dict) or state.get("version") != 2:
+                    raise ValueError("Invalid checkpoint")
                 count = state["completed"]
                 total = state.get("total", 0)
+                if type(count) is not int or type(total) is not int or not 0 <= count <= total:
+                    raise ValueError("Invalid checkpoint progress")
                 detail += f"   ·   {count} of {total} segments saved" if total else f"   ·   Saved segments: {count}"
                 if total:
                     self.bar["value"] = count / total
+            self.lock_recovery(True)
             self.info.set(detail)
             if not continuing:
                 self.session.release()
             return True
         except (ValueError, OSError, TypeError, KeyError) as exc:
             self.session.release()
+            self.lock_recovery(False)
+            self.status.set("Restore the checkpoint or forget the queue in Jobs")
             self.info.set(f"Could not restore queue. {exc}")
             return False
 
@@ -266,9 +286,15 @@ class Studio:
             self.select_files(paths)
 
     def select_files(self, paths):
+        try:
+            items = [(src, src.with_name(src.stem + "_typed" + adapter_for(src).extension))
+                     for src in map(Path, paths)]
+        except ValueError as exc:
+            self.info.set(str(exc))
+            return
+        if not items:
+            return
         self.draft = True
-        items = [(src, src.with_name(src.stem + "_typed" + adapter_for(src).extension))
-                 for src in map(Path, paths)]
         self.source.set(str(items[0][0]))
         self.output.set(str(items[0][1]))
         self.resume.set(False)
@@ -350,6 +376,7 @@ class Studio:
         if not dry:
             self.draft = False
         self.original_pair = items[0]
+        self.original_resume = self.resume.get()
         self.dry = dry
         self.settings = options
         self.launch()
@@ -358,12 +385,6 @@ class Studio:
         self.control = Control()
         if not self.dry:
             self.control.session = self.session
-            self.session.data["active"] = True
-            try:
-                self.session.write()
-            except OSError as exc:
-                self.events.put(("error", "Could not save queue", str(exc)))
-                return
         for widget in self.inputs:
             widget.state(["disabled"])
         self.pause.configure(state="normal", text="Pause")
@@ -405,7 +426,7 @@ class Studio:
                         return
                     self.session.begin([(Path(self.source.get()), Path(self.output.get())), *self.batch],
                                        {k: v.get() for k,v in self.values.items()},
-                                       self.review.get(), self.name.get(), self.resume.get())
+                                       self.review.get(), self.name.get(), self.resume.get(), draft=True)
                 except (ValueError, OSError):
                     # An unstarted draft should not prevent closing the window.
                     pass
@@ -445,12 +466,13 @@ class Studio:
                     self.jobs.configure(text=f"Jobs ({len(self.pending)+1})")
                     self.launch()
                     continue
-                if self.dry and kind == "done" and not stopped:
-                    batch = self.batch[:]
+                if self.dry:
+                    self.switching = True
                     self.source.set(str(self.original_pair[0]))
                     self.output.set(str(self.original_pair[1]))
-                    self.batch = batch
-                    self.jobs.configure(text=f"Jobs ({len(batch)+1})")
+                    self.switching = False
+                    self.resume.set(self.original_resume)
+                    self.jobs.configure(text=f"Jobs ({len(self.batch)+1})")
                 else:
                     self.batch = self.pending[:]
                 for widget in self.inputs:

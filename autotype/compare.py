@@ -9,7 +9,7 @@ import tempfile
 
 def render(pdf, target, dpi):
     subprocess.run(["pdftoppm", "-r", str(dpi), "-png", str(pdf.resolve()), str(target)],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, timeout=180)
     pages = sorted(target.parent.glob(target.name + "-*.png"),
                    key=lambda p: int(p.stem.rsplit("-", 1)[1]))
     if not pages:

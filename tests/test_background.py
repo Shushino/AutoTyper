@@ -26,6 +26,22 @@ def fixture(path):
     return path
 
 
+def test_extraction_limits_and_signature_case(tmp_path, monkeypatch):
+    from autotype import storage
+    source = fixture(tmp_path / "example.docx")
+    job = Package(source)
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "MAX_TOTAL", 128)
+        with pytest.raises(ValueError, match="budget"):
+            Package(source)
+        with pytest.raises(ValueError, match="budget"):
+            job.verify(source)
+    with ZipFile(source, "a") as archive:
+        archive.writestr("_XMLSignatures/sig1.xml", "<signature/>")
+    with pytest.raises(ValueError, match="Signed"):
+        Package(source)
+
+
 def test_package_roundtrip(tmp_path):
     source = fixture(tmp_path / "source.docx")
     original = source.read_bytes()

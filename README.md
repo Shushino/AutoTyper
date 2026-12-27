@@ -6,6 +6,12 @@ AutoTyper Studio is a Windows app that replays typing in Word documents, PowerPo
 
 The standalone executable includes Python and Tk. It is unsigned. Modern Office files work without Microsoft Office installed. Older binary files require the corresponding desktop Office app, even for a dry run.
 
+## What's new in 0.30.0
+
+- **Editable drafts.** Close Studio before starting a queue and reopen it to adjust settings or run a dry check. If a dry run fails midway, the full queue stays available.
+- **Recovery guidance.** If Studio cannot read a saved checkpoint, it explains how to recover the queue. Restore the original `.atstate` file before resuming, or use **Jobs → Forget saved queue** to start over.
+- **Foreground controls.** Keyboard mode checks the destination window before sending each key down. Hybrid tracks Word positions across emoji and other characters that occupy two UTF-16 units.
+
 ## Your first background job
 
 1. Open `AutoTyperStudio.exe` and click **Browse**. Select one or more trusted Office files. You can also drop files onto the executable.
@@ -38,7 +44,9 @@ Studio preserves the Office package around the replayed text, including images, 
 
 **What verification means.** Studio checks the replayed text and compares the rebuilt package with its source before publishing a new file. For legacy inputs, the comparison uses a temporary Office conversion. Conversion can change layout. Fonts, printer settings and Office versions can also affect rendering. For a page-by-page check, see [visual verification](docs/studio.md#optional-visual-verification).
 
-Use trusted files only. Signed and macro-enabled packages are unsupported. Studio does not sanitize Office documents.
+Use trusted files only. Signed and macro-enabled packages are unsupported. Studio rejects packages above 20,000 entries, 128 MiB per uncompressed part or 512 MiB total uncompressed. Studio does not sanitize Office documents.
+
+In the [Windows compatibility tests](docs/compatibility.md), Studio verified 15 copies and left all originals unchanged. At 120 DPI, 51 of 52 printed pages matched exactly. The remaining page contained a legacy DOC picture that also rendered differently after Word's own DOCX conversion.
 
 ## Choose how to run AutoTyper
 
@@ -99,6 +107,12 @@ For a live keyboard run, start the countdown and switch to a blank text editor b
 ```
 
 Live Word integration tests are opt-in because they interact with a running Word instance. Start with the automated suite and read the [Hybrid guide](docs/hybrid-mode.md) before enabling live tests.
+
+With PyInstaller installed, you can test the packaged executable as part of a build. Supply a folder of trusted Office files. The script runs the EXE in dry-run mode and writes the checksum after the check succeeds.
+
+```powershell
+.\build-studio.ps1 -OutputDirectory .\dist -FixtureDirectory C:\Test\OfficeOriginals
+```
 
 - [Project guide](PROJECT_GUIDE.md) — architecture, source map, verification and review priorities
 - [Studio guide](docs/studio.md) — background playback, recovery, executable builds and PDF comparison

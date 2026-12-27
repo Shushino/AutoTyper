@@ -78,6 +78,18 @@ def _keyboard_event(vk: int, flags: int = 0):
     return ctypes.pointer(event)
 
 
+def test_break_and_two_control_keys():
+    controller = _Controller()
+    monitor = WindowsSuppressingHotkeyMonitor(controller)
+    user = _User32()
+    for key, event in [(0xA2, WM_KEYDOWN), (0xA3, WM_KEYDOWN), (0xA2, WM_KEYUP)]:
+        monitor._handle_hook_event(0, event, _keyboard_event(key), user)
+    for key in (monitor._stop_vk, 3):
+        for event in (WM_KEYDOWN, WM_KEYDOWN, WM_KEYUP):
+            assert monitor._handle_hook_event(0, event, _keyboard_event(key), user) == 1
+    assert controller.stops == 2
+
+
 def test_hybrid_hook_consumes_pause_and_ctrl_pause_without_forwarding() -> None:
     controller = _Controller()
     user32 = _User32()

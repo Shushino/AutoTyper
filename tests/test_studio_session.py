@@ -11,6 +11,59 @@ from autotype.background import Package
 from autotype.session import Session
 
 
+def test_draft_invalid_drop_and_lost_checkpoint(tmp_path):
+    for mode in ("save", "restore"):
+        subprocess.run([sys.executable, "-c", DRAFT_PROCESS, mode, str(tmp_path)],
+                       timeout=30, check=True)
+
+
+DRAFT_PROCESS = """
+import sys
+from pathlib import Path
+from docx import Document
+
+def launch(tmp_path):
+    from tkinter import Tk
+    from autotype.gui import Studio
+    path = tmp_path / "one.docx"
+    Document().save(path)
+    root = Tk()
+    root.withdraw()
+    ui = Studio(root)
+    if sys.argv[1] == "save":
+        ui.select_files([path])
+        ui.select_files([tmp_path / "unknown.zzz"])
+        assert ui.source.get() == str(path)
+        ui.close()
+        return
+    try:
+        assert ui.draft and not ui.session.path.exists()
+        assert ui.start_button.cget("text") == "Start typing"
+        import time
+        broken = tmp_path / "bad.docx"
+        broken.write_bytes(b"invalid")
+        ui.select_files([path, broken])
+        queued = list(ui.batch)
+        ui.start(True)
+        while ui.control:
+            root.update()
+            time.sleep(.01)
+        assert ui.status.get() == "Check your settings or file"
+        assert ui.source.get() == str(path) and ui.batch == queued
+        assert not ui.session.path.exists()
+        ui.session.begin([(path, tmp_path / "out.docx")],
+                         {k: v.get() for k,v in ui.values.items()}, True, "", False)
+        ui.session.started()
+        assert not ui.restore_queue()
+        assert "checkpoint" in ui.status.get()
+        assert ui.start_button.cget("text") != "Resume"
+    finally:
+        root.destroy()
+
+launch(Path(sys.argv[2]))
+"""
+
+
 # Each run owns a distinct Tk interpreter and an isolated application-data directory.
 PROCESS = """
 import json, os, sys, time

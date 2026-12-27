@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autotype"
-version = "0.26.1"
+version = "0.30.0"
 description = "Windows typing automation and background Office document playback"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["python-docx", "pywin32>=306; sys_platform == 'win32'"]
+dependencies = ["python-docx", "lxml", "pywin32>=306; sys_platform == 'win32'"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

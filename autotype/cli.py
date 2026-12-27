@@ -24,7 +24,7 @@ from .config import (
 )
 from .controller import RunController, RunState
 from .executors import WindowsExecutor
-from .hotkeys import WindowsHotkeyMonitor
+from .hotkeys import WindowsSuppressingHotkeyMonitor as WindowsHotkeyMonitor
 from .input import InputError, load_input_content, resolve_input_path
 from .hybrid_input import HybridInputError, load_hybrid_plan
 from .hybrid_source import prepare_hybrid_source
@@ -358,10 +358,17 @@ def main(argv: list[str] | None = None) -> int:
     if os.name != "nt":
         raise SystemExit("Live typing requires Windows.")
 
+    from .focus import KeyboardGuard, FocusError
+    guard = KeyboardGuard()
+
     def status_callback(state: RunState, message: str) -> None:
+        if state == RunState.RUNNING and guard.owner is None and hasattr(executor, "_send_input"):
+            guard.check()
         print(_format_live_status(state, message))
 
     executor = WindowsExecutor()
+    if hasattr(executor, "_send_input"):
+        executor.input_guard = guard.check
     controller = RunController(executor=executor, config=typing_config, status_callback=status_callback)
     monitor = WindowsHotkeyMonitor(
         controller=controller,
@@ -374,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
     monitor.start()
     try:
         result = controller.run(progress_tracker, countdown_seconds=typing_config.countdown_seconds)
+    except FocusError as exc:
+        raise SystemExit(str(exc)) from exc
     finally:
         monitor.close()
 

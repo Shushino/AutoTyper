@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import tempfile
 
+from .storage import replace_state
+
 
 def digest(path):
     with path.open("rb") as stream:
@@ -49,12 +51,12 @@ class Session:
                 json.dump(self.data, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(candidate, self.path)
+            replace_state(candidate, self.path)
 
-    def begin(self, items, values, review, name, manual):
+    def begin(self, items, values, review, name, manual, *, draft=False):
         self.data = dict(version=1, jobs=[[str(a.absolute()), str(b.absolute())] for a, b in items],
                          index=0, values=values, review=review, name=name, manual=manual,
-                         active=False, receipt=None)
+                         draft=draft, active=False, receipt=None)
         self.write()
 
     def load(self):
@@ -62,6 +64,7 @@ class Session:
         if (not isinstance(data, dict) or data.get("version") != 1
                 or not isinstance(data.get("jobs"), list) or not data["jobs"]
                 or type(data.get("index")) is not int or not 0 <= data["index"] <= len(data["jobs"])
+                or type(data.get("draft", False)) is not bool
                 or not isinstance(data.get("values"), dict)
                 or not all(isinstance(v, str) for v in data["values"].values())
                 or not isinstance(data.get("name"), str)
@@ -75,15 +78,24 @@ class Session:
         if data.get("receipt") and data["index"] < len(data["jobs"]):
             output = Path(data["jobs"][data["index"]][1])
             if output.is_file() and digest(output) == data["receipt"]:
+                checkpoint = output.with_suffix(".atstate")
+                expected = data.get("checkpoint_digest")
                 self.advance()
+                if expected and checkpoint.is_file() and digest(checkpoint) == expected:
+                    checkpoint.unlink(missing_ok=True)
         return self.data
 
-    def publishing(self, candidate):
+    def started(self):
+        self.data["active"] = True
+        self.write()
+
+    def publishing(self, candidate, checkpoint_digest=None):
+        self.data["checkpoint_digest"] = checkpoint_digest
         self.data["receipt"] = digest(candidate)
         self.write()
 
     def advance(self):
-        self.data.update(index=self.data["index"] + 1, receipt=None, active=False, manual=False)
+        self.data.update(index=self.data["index"] + 1, receipt=None, checkpoint_digest=None, active=False, manual=False)
         self.write()
 
     def clear(self):

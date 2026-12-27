@@ -1,4 +1,4 @@
-# AutoTyper Studio 0.26.1
+# AutoTyper Studio 0.30.0
 
 ## What the program does
 
@@ -150,11 +150,11 @@ for the design history.
 
 ## Verification and review priorities
 
-The recovery build passed 325 automated tests on Windows. Three opt-in Word
-integration checks were skipped. The restart tests used distinct processes,
-including an abrupt termination, rather than a physical power cut. Earlier
-Office comparisons found a small chart-height difference converting a legacy
-DOC. Render original and output to PDF on the same machine and compare them
+The Windows suite passed 340 automated tests. Three opt-in Word checks were
+skipped, and the isolated numbering check passed separately. Restart tests
+used distinct processes, including an abrupt termination. See the
+[compatibility report](docs/compatibility.md) for the legacy DOC image
+difference. Render original and output to PDF on the same machine and compare them
 with `python -m autotype.compare original.pdf copy.pdf --dpi 120` using Poppler
 on PATH. A matching raster cannot establish formula correctness or editability.
 

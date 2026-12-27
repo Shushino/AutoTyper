@@ -130,7 +130,10 @@ def test_legacy_doc_source_converts_read_only_and_cleans_up(tmp_path: Path, monk
         def __init__(self) -> None:
             self.closed = False
 
-        def SaveAs2(self, target, FileFormat):
+        HasVBProject = False
+
+        def SaveAs2(self, target, FileFormat, AddToRecentFiles):
+            assert not AddToRecentFiles
             assert FileFormat == 12
             shutil.copyfile(converted, target)
 
@@ -146,12 +149,14 @@ def test_legacy_doc_source_converts_read_only_and_cleans_up(tmp_path: Path, monk
 
         def Open(self, path, **kwargs):
             assert app.AutomationSecurity == 3
-            assert kwargs == {"ReadOnly": True, "AddToRecentFiles": False, "Visible": False}
-            assert path == str(source.resolve())
+            assert kwargs == {"ReadOnly": True, "AddToRecentFiles": False, "Visible": False, "PasswordDocument": ""}
+            assert Path(path) != source and Path(path).read_bytes() == source.read_bytes()
+            assert app.DisplayAlerts == 0
             return self.document
 
     class FakeApplication:
         AutomationSecurity = 2
+        DisplayAlerts = -1
 
         def __init__(self) -> None:
             self.Documents = FakeDocuments()
@@ -179,7 +184,7 @@ def test_legacy_source_never_takes_over_existing_window(tmp_path, monkeypatch):
     current = SimpleNamespace(Path=str(tmp_path), FullName=str(source))
     docs = SimpleNamespace(Count=1, Item=lambda index: current,
                            Open=lambda *a, **kw: pytest.fail("attempted to reopen user document"))
-    app = SimpleNamespace(Documents=docs, AutomationSecurity=2)
+    app = SimpleNamespace(Documents=docs, AutomationSecurity=2, DisplayAlerts=-1)
     monkeypatch.setattr(hybrid_source_module, "_load_active_object", lambda: lambda _: app)
     with pytest.raises(hybrid_source_module.HybridWordError, match="already open"):
         hybrid_source_module.prepare_hybrid_source(source)
